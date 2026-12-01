@@ -11,7 +11,7 @@ import {
   installDialogLightDismissFallback,
 } from './components/Dialogs';
 import { MessageDetailPaneView, type BodyViewMode } from './components/MessageDetailPane';
-import { MessageListPaneView } from './components/MessageListPane';
+import { filterVisibleMessages, MessageListPaneView } from './components/MessageListPane';
 import { ToastManager } from './components/Toast';
 import {
   ApiClientError,
@@ -30,10 +30,12 @@ import {
   saveStoredSettings,
   type ThemePreference,
 } from './utils/storage';
+import { translateEmailContent, type TranslatedEmailContent } from './utils/translateEmail';
 
 const PAGE_SIZE = 20;
 const MAX_DETAIL_CACHE = 60;
 const MAX_MAILBOX_CACHE = 40;
+const AUTO_REFRESH_INTERVAL_MS = 15_000;
 
 interface AppState {
   accounts: AccountItem[];
@@ -51,10 +53,20 @@ interface AppState {
   selectedUids: Set<number>;
   activeMessageUid: number | null;
   unreadOnly: boolean;
+  messageSearch: string;
+  autoRefresh: boolean;
   detailLoading: boolean;
   detailError: string | null;
   detail: MessageDetailResponseData | null;
   bodyViewMode: BodyViewMode;
+  showTranslation: boolean;
+  translating: boolean;
+  translatedDetail: TranslatedEmailContent | null;
+  collapsedPanes: {
+    accounts: boolean;
+    messages: boolean;
+    detail: boolean;
+  };
 }
 
 const initialSettings = loadStoredSettings();
@@ -75,22 +87,38 @@ const state: AppState = {
   selectedUids: new Set(),
   activeMessageUid: null,
   unreadOnly: false,
+  messageSearch: '',
+  autoRefresh: true,
   detailLoading: false,
   detailError: null,
   detail: null,
   bodyViewMode: 'html',
+  showTranslation: false,
+  translating: false,
+  translatedDetail: null,
+  collapsedPanes: {
+    accounts: false,
+    messages: false,
+    detail: false,
+  },
 };
 
 const detailCache = new Map<string, MessageDetailResponseData>();
+const translationCache = new Map<string, TranslatedEmailContent>();
 const mailboxCache = new Map<string, { total: number; page: number; messages: MessageSummary[] }>();
 
 let batchAbortController: AbortController | null = null;
 let mailboxAbortController: AbortController | null = null;
+let silentRefreshAbortController: AbortController | null = null;
+let silentRefreshInFlight = false;
+let autoRefreshTimer: number | null = null;
 let detailAbortController: AbortController | null = null;
+let translateAbortController: AbortController | null = null;
 
 // DOM refs
 const announcerEl = document.getElementById('live-announcer')!;
 const toastRegionEl = document.getElementById('toast-region')!;
+const globalStatsPillEl = document.getElementById('global-stats-pill')!;
 const progressWrapEl = document.getElementById('batch-progress-wrap')!;
 const progressTextEl = document.getElementById('batch-progress-text')!;
 const progressEl = document.getElementById('batch-progress') as HTMLProgressElement;
@@ -98,10 +126,20 @@ const concurrencySelect = document.getElementById('concurrency-select') as HTMLS
 const themeToggleBtn = document.getElementById('btn-theme-toggle') as HTMLButtonElement;
 const importBtn = document.getElementById('btn-open-import') as HTMLButtonElement;
 const verifyAllBtn = document.getElementById('btn-verify-all') as HTMLButtonElement;
+const verifyAllLabelEl = document.getElementById('verify-all-label')!;
 const retryFailedBtn = document.getElementById('btn-retry-failed') as HTMLButtonElement;
+const retryFailedBadgeEl = document.getElementById('retry-failed-badge')!;
+const clearFailedBtn = document.getElementById('btn-clear-failed') as HTMLButtonElement;
+const clearFailedBadgeEl = document.getElementById('clear-failed-badge')!;
 const exportBtn = document.getElementById('btn-export-accounts') as HTMLButtonElement;
 const clearLocalBtn = document.getElementById('btn-clear-local') as HTMLButtonElement;
+const workspaceShellEl = document.getElementById('workspace-shell')!;
+const accountsPaneEl = document.getElementById('pane-accounts')!;
+const messagesPaneEl = document.getElementById('pane-messages')!;
 const detailPaneEl = document.getElementById('pane-detail')!;
+const collapseAccountsBtn = document.getElementById('collapse-pane-accounts') as HTMLButtonElement;
+const collapseMessagesBtn = document.getElementById('collapse-pane-messages') as HTMLButtonElement;
+const collapseDetailBtn = document.getElementById('collapse-pane-detail') as HTMLButtonElement;
 
 const toast = new ToastManager(toastRegionEl, announcerEl);
 
@@ -122,6 +160,9 @@ function invalidateAccountCaches(accountId: string): void {
   }
   for (const key of Array.from(detailCache.keys())) {
     if (key.startsWith(prefix)) detailCache.delete(key);
+  }
+  for (const key of Array.from(translationCache.keys())) {
+    if (key.startsWith(prefix)) translationCache.delete(key);
   }
 }
 
@@ -187,10 +228,16 @@ const sidebarView = new AccountSidebarView(document.getElementById('pane-account
       editImapDialog.open(target);
     }
   },
+  onCopyEmail: (id) => {
+    const target = state.accounts.find((a) => a.id === id);
+    if (target) {
+      void copyText(target.email, '邮箱账号');
+    }
+  },
   onCopyAccount: (id) => {
     const target = state.accounts.find((a) => a.id === id);
     if (target) {
-      void copyText(target.email, '邮箱');
+      void copyText(`${target.email}:${target.password}`, '邮箱和密码');
     }
   },
   onDeleteAccount: (id) => {
@@ -223,7 +270,7 @@ const listView = new MessageListPaneView(document.getElementById('pane-messages'
     void loadMailboxPage(state.page, true);
   },
   onToggleSelectAll: (checked) => {
-    const visible = state.unreadOnly ? state.messages.filter((m) => !m.seen) : state.messages;
+    const visible = filterVisibleMessages(state.messages, state.unreadOnly, state.messageSearch);
     if (checked) {
       for (const m of visible) state.selectedUids.add(m.uid);
     } else {
@@ -252,6 +299,16 @@ const listView = new MessageListPaneView(document.getElementById('pane-messages'
     state.unreadOnly = unreadOnly;
     renderMessageList();
   },
+  onSearchChange: (query) => {
+    state.messageSearch = query;
+    renderMessageList();
+  },
+  onAutoRefreshChange: (enabled) => {
+    state.autoRefresh = enabled;
+    syncAutoRefreshTimer();
+    renderMessageList();
+    toast.show(enabled ? '已开启新邮件自动刷新 (每 15 秒)' : '已暂停自动刷新', 'info');
+  },
 });
 
 const detailView = new MessageDetailPaneView(
@@ -262,6 +319,9 @@ const detailView = new MessageDetailPaneView(
   },
   (subject) => {
     void copyText(subject, '主题');
+  },
+  () => {
+    void handleToggleTranslate();
   },
 );
 
@@ -281,7 +341,6 @@ const importDialog = createImportDialogController(
 
     renderAll();
 
-    // Auto-discover & auto-verify newly imported / updated accounts immediately (zero manual clicks)
     const importedEmailSet = new Set(result.entries.map((e) => e.email.trim().toLowerCase()));
     const toAutoCheck = state.accounts.filter(
       (acc) => importedEmailSet.has(acc.id) && acc.status === 'idle',
@@ -329,7 +388,10 @@ const editImapDialog = createEditImapDialogController(
 
 function resetMailboxAndDetail(): void {
   mailboxAbortController?.abort();
+  silentRefreshAbortController?.abort();
+  silentRefreshInFlight = false;
   detailAbortController?.abort();
+  translateAbortController?.abort();
   state.messages = [];
   state.totalMessages = 0;
   state.page = 1;
@@ -338,9 +400,53 @@ function resetMailboxAndDetail(): void {
   state.selectedUids.clear();
   state.activeMessageUid = null;
   state.unreadOnly = false;
+  state.messageSearch = '';
   state.detailLoading = false;
   state.detailError = null;
   state.detail = null;
+  state.showTranslation = false;
+  state.translating = false;
+  state.translatedDetail = null;
+  syncAutoRefreshTimer();
+}
+
+type PaneKey = 'accounts' | 'messages' | 'detail';
+
+function applyPaneCollapseLayout(): void {
+  const paneEntries: Array<[PaneKey, HTMLElement, HTMLButtonElement]> = [
+    ['accounts', accountsPaneEl, collapseAccountsBtn],
+    ['messages', messagesPaneEl, collapseMessagesBtn],
+    ['detail', detailPaneEl, collapseDetailBtn],
+  ];
+
+  const openCount = paneEntries.filter(([key]) => !state.collapsedPanes[key]).length;
+  workspaceShellEl.dataset.accCollapsed = String(state.collapsedPanes.accounts);
+  workspaceShellEl.dataset.msgCollapsed = String(state.collapsedPanes.messages);
+  workspaceShellEl.dataset.detCollapsed = String(state.collapsedPanes.detail);
+
+  for (const [key, paneEl, collapseBtn] of paneEntries) {
+    const collapsed = state.collapsedPanes[key];
+    paneEl.classList.toggle('is-collapsed', collapsed);
+    const rail = paneEl.querySelector<HTMLElement>('.pane-collapsed-rail');
+    if (rail) {
+      rail.hidden = !collapsed;
+    }
+    collapseBtn.disabled = !collapsed && openCount <= 1;
+  }
+}
+
+function setPaneCollapsed(pane: PaneKey, collapsed: boolean): void {
+  if (collapsed) {
+    const openCount = (['accounts', 'messages', 'detail'] as PaneKey[]).filter(
+      (k) => !state.collapsedPanes[k],
+    ).length;
+    if (openCount <= 1 && !state.collapsedPanes[pane]) {
+      toast.show('至少保留一个展开的工作区域', 'info');
+      return;
+    }
+  }
+  state.collapsedPanes[pane] = collapsed;
+  applyPaneCollapseLayout();
 }
 
 function renderSidebar(): void {
@@ -350,19 +456,29 @@ function renderSidebar(): void {
     state.accountFilter,
     state.accountSearch,
   );
-  verifyAllBtn.textContent = state.isBatchVerifying ? '停止验活' : '全部验活';
-  verifyAllBtn.disabled = state.accounts.length === 0 && !state.isBatchVerifying;
 
-  const failedOrIdle = state.accounts.filter((a) => a.status === 'error' || a.status === 'idle');
-  const showRetryFailed =
-    !state.isBatchVerifying &&
-    failedOrIdle.length > 0 &&
-    failedOrIdle.length < state.accounts.length;
-  retryFailedBtn.hidden = !showRetryFailed;
-  retryFailedBtn.textContent = `重检异常 (${failedOrIdle.length})`;
+  const totalCount = state.accounts.length;
+  const okCount = state.accounts.filter((a) => a.status === 'ok').length;
+  const failedCount = state.accounts.filter((a) => a.status === 'error').length;
+  const abnormalCount = state.accounts.filter((a) => a.status === 'error' || a.status === 'idle').length;
 
-  exportBtn.disabled = state.accounts.length === 0;
-  clearLocalBtn.disabled = state.accounts.length === 0;
+  globalStatsPillEl.textContent =
+    totalCount > 0 ? `总计 ${totalCount} · 可用 ${okCount} · 失败 ${failedCount}` : '0 账号';
+
+  verifyAllLabelEl.textContent = state.isBatchVerifying ? '停止验活' : '全部验活';
+  verifyAllBtn.classList.toggle('is-running', state.isBatchVerifying);
+  verifyAllBtn.disabled = totalCount === 0 && !state.isBatchVerifying;
+
+  retryFailedBtn.disabled = state.isBatchVerifying || abnormalCount === 0;
+  retryFailedBadgeEl.hidden = abnormalCount === 0;
+  retryFailedBadgeEl.textContent = String(abnormalCount);
+
+  clearFailedBtn.disabled = state.isBatchVerifying || failedCount === 0;
+  clearFailedBadgeEl.hidden = failedCount === 0;
+  clearFailedBadgeEl.textContent = String(failedCount);
+
+  exportBtn.disabled = totalCount === 0;
+  clearLocalBtn.disabled = totalCount === 0;
 }
 
 function renderMessageList(): void {
@@ -377,6 +493,8 @@ function renderMessageList(): void {
     selectedUids: state.selectedUids,
     activeMessageUid: state.activeMessageUid,
     unreadOnly: state.unreadOnly,
+    searchQuery: state.messageSearch,
+    autoRefresh: state.autoRefresh,
   });
 }
 
@@ -386,6 +504,9 @@ function renderDetail(): void {
     errorMessage: state.detailError,
     detail: state.detail,
     viewMode: state.bodyViewMode,
+    showTranslation: state.showTranslation,
+    translating: state.translating,
+    translatedContent: state.translatedDetail,
   });
 }
 
@@ -410,7 +531,7 @@ async function runVerifyForList(targets: AccountItem[]): Promise<void> {
   progressWrapEl.hidden = false;
   progressEl.max = targets.length;
   progressEl.value = 0;
-  progressTextEl.textContent = `验活进度 0 / ${targets.length}`;
+  progressTextEl.textContent = `验活 0 / ${targets.length}`;
   renderSidebar();
 
   let okDelta = 0;
@@ -448,7 +569,18 @@ async function runVerifyForList(targets: AccountItem[]): Promise<void> {
           }));
           if (state.selectedAccountId === id) {
             state.totalMessages = res.totalMessages;
-            if (state.messagesError || state.messages.length === 0) {
+            if (res.totalMessages === 0) {
+              state.messages = [];
+              state.messagesLoading = false;
+              state.messagesError = null;
+              setBoundedCache(
+                mailboxCache,
+                `${id}:1`,
+                { total: 0, page: 1, messages: [] },
+                MAX_MAILBOX_CACHE,
+              );
+              renderMessageList();
+            } else if (state.messagesError || state.messages.length === 0) {
               state.messagesError = null;
               void loadMailboxPage(1, true);
             } else {
@@ -471,7 +603,7 @@ async function runVerifyForList(targets: AccountItem[]): Promise<void> {
         },
         onProgress: (completed, total) => {
           progressEl.value = completed;
-          progressTextEl.textContent = `验活进度 ${completed} / ${total}`;
+          progressTextEl.textContent = `验活 ${completed} / ${total}`;
         },
       },
       signal,
@@ -502,12 +634,52 @@ async function selectAccount(id: string): Promise<void> {
   await loadMailboxPage(1);
 }
 
-async function loadMailboxPage(page: number, forceRefresh = false): Promise<void> {
+function syncAutoRefreshTimer(): void {
+  if (autoRefreshTimer !== null) {
+    window.clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+
+  const account = getSelectedAccount();
+  if (
+    !state.autoRefresh ||
+    !account ||
+    account.status !== 'ok' ||
+    state.page !== 1 ||
+    document.visibilityState !== 'visible'
+  ) {
+    return;
+  }
+
+  autoRefreshTimer = window.setInterval(() => {
+    if (
+      state.autoRefresh &&
+      !state.messagesLoading &&
+      !state.isBatchVerifying &&
+      !silentRefreshInFlight &&
+      state.page === 1 &&
+      document.visibilityState === 'visible'
+    ) {
+      void loadMailboxPage(1, true, { silent: true });
+    }
+  }, AUTO_REFRESH_INTERVAL_MS);
+}
+
+async function loadMailboxPage(
+  page: number,
+  forceRefresh = false,
+  opts: { silent?: boolean } = {},
+): Promise<void> {
   const account = getSelectedAccount();
   if (!account) return;
 
+  const silent = Boolean(opts.silent);
+  if (silent && (state.messagesLoading || silentRefreshInFlight || state.page !== 1)) {
+    return;
+  }
+
   const cacheKey = `${account.id}:${page}`;
-  if (!forceRefresh) {
+  if (!forceRefresh && !silent) {
     const cached = mailboxCache.get(cacheKey);
     if (cached) {
       state.page = cached.page;
@@ -517,19 +689,35 @@ async function loadMailboxPage(page: number, forceRefresh = false): Promise<void
       state.messagesError = null;
       state.selectedUids.clear();
       renderMessageList();
+      syncAutoRefreshTimer();
       return;
     }
   }
 
-  mailboxAbortController?.abort();
-  mailboxAbortController = new AbortController();
-  const signal = mailboxAbortController.signal;
+  let controller: AbortController;
+  if (silent) {
+    silentRefreshAbortController?.abort();
+    silentRefreshAbortController = new AbortController();
+    silentRefreshInFlight = true;
+    controller = silentRefreshAbortController;
+  } else {
+    silentRefreshAbortController?.abort();
+    silentRefreshInFlight = false;
+    mailboxAbortController?.abort();
+    mailboxAbortController = new AbortController();
+    controller = mailboxAbortController;
 
-  state.page = page;
-  state.messagesLoading = true;
-  state.messagesError = null;
-  state.selectedUids.clear();
-  renderMessageList();
+    state.page = page;
+    state.messagesLoading = true;
+    state.messagesError = null;
+    state.selectedUids.clear();
+    renderMessageList();
+    syncAutoRefreshTimer();
+  }
+  const signal = controller.signal;
+
+  const prevTotal = state.totalMessages;
+  const prevTopUid = state.messages[0]?.uid;
 
   try {
     const res = await apiFetchMessages(
@@ -551,6 +739,14 @@ async function loadMailboxPage(page: number, forceRefresh = false): Promise<void
     state.totalMessages = res.total;
     state.page = res.page;
     state.messagesLoading = false;
+    state.messagesError = null;
+
+    if (silent && state.selectedUids.size > 0) {
+      const presentUids = new Set(res.messages.map((m) => m.uid));
+      for (const uid of Array.from(state.selectedUids)) {
+        if (!presentUids.has(uid)) state.selectedUids.delete(uid);
+      }
+    }
 
     setBoundedCache(
       mailboxCache,
@@ -564,9 +760,10 @@ async function loadMailboxPage(page: number, forceRefresh = false): Promise<void
       imapHost: res.host ?? item.imapHost,
       imapPort: res.port ?? item.imapPort,
       tlsMode: res.tlsMode ?? item.tlsMode,
-      discoverSource: item.discoverSource && item.discoverSource !== 'manual'
-        ? item.discoverSource
-        : res.discoverSource ?? item.discoverSource,
+      discoverSource:
+        item.discoverSource && item.discoverSource !== 'manual'
+          ? item.discoverSource
+          : res.discoverSource ?? item.discoverSource,
       status: 'ok',
       errorCode: undefined,
       errorMessage: undefined,
@@ -574,11 +771,32 @@ async function loadMailboxPage(page: number, forceRefresh = false): Promise<void
       totalMessages: res.total,
       lastCheckedAt: Date.now(),
     }));
+
+    if (silent) {
+      const newTopUid = res.messages[0]?.uid;
+      const hasNewMail =
+        (newTopUid !== undefined && prevTopUid !== undefined && newTopUid > prevTopUid) ||
+        res.total > prevTotal;
+      if (hasNewMail) {
+        const diff = Math.max(1, res.total - prevTotal);
+        toast.show(
+          `收到 ${diff} 封新邮件：${res.messages[0]?.subject || '(无主题)'}`,
+          'success',
+        );
+      }
+    }
+
     renderSidebar();
     renderMessageList();
+    syncAutoRefreshTimer();
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return;
     if (state.selectedAccountId !== account.id) return;
+
+    if (silent) {
+      // Silent background polling never disrupts active list view on transient hiccups
+      return;
+    }
 
     state.messagesLoading = false;
     const msg = err instanceof ApiClientError ? `[${err.code}] ${err.message}` : '读取邮件列表失败';
@@ -596,6 +814,11 @@ async function loadMailboxPage(page: number, forceRefresh = false): Promise<void
       renderSidebar();
     }
     renderMessageList();
+    syncAutoRefreshTimer();
+  } finally {
+    if (silent && silentRefreshAbortController === controller) {
+      silentRefreshInFlight = false;
+    }
   }
 }
 
@@ -604,6 +827,10 @@ async function loadMessageDetail(uid: number): Promise<void> {
   if (!account) return;
 
   detailAbortController?.abort();
+  translateAbortController?.abort();
+  state.showTranslation = false;
+  state.translating = false;
+  state.translatedDetail = null;
 
   const cacheKey = `${account.id}:${uid}`;
   const cached = detailCache.get(cacheKey);
@@ -613,6 +840,9 @@ async function loadMessageDetail(uid: number): Promise<void> {
     state.detailLoading = false;
     state.detailError = null;
     state.bodyViewMode = cached.html && cached.html.trim() ? 'html' : 'text';
+    if (state.collapsedPanes.detail) {
+      setPaneCollapsed('detail', false);
+    }
     renderMessageList();
     renderDetail();
     return;
@@ -652,9 +882,12 @@ async function loadMessageDetail(uid: number): Promise<void> {
     state.detail = enriched;
     state.detailLoading = false;
     state.bodyViewMode = enriched.html && enriched.html.trim() ? 'html' : 'text';
+    if (state.collapsedPanes.detail) {
+      setPaneCollapsed('detail', false);
+    }
     renderDetail();
 
-    if (window.innerWidth <= 760) {
+    if (window.innerWidth <= 820) {
       const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       detailPaneEl.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
     }
@@ -667,6 +900,55 @@ async function loadMessageDetail(uid: number): Promise<void> {
     state.detailError =
       err instanceof ApiClientError ? `[${err.code}] ${err.message}` : '读取邮件详情失败';
     renderDetail();
+  }
+}
+
+async function handleToggleTranslate(): Promise<void> {
+  const account = getSelectedAccount();
+  const detail = state.detail;
+  if (!account || !detail || state.translating) return;
+
+  if (state.showTranslation) {
+    state.showTranslation = false;
+    renderDetail();
+    return;
+  }
+
+  const cacheKey = `${account.id}:${detail.uid}`;
+  const cached = translationCache.get(cacheKey);
+  if (cached) {
+    state.translatedDetail = cached;
+    state.showTranslation = true;
+    renderDetail();
+    return;
+  }
+
+  translateAbortController?.abort();
+  translateAbortController = new AbortController();
+  const signal = translateAbortController.signal;
+
+  state.translating = true;
+  renderDetail();
+
+  try {
+    const translated = await translateEmailContent(detail, signal);
+    if (signal.aborted || state.selectedAccountId !== account.id || state.activeMessageUid !== detail.uid) {
+      return;
+    }
+    setBoundedCache(translationCache, cacheKey, translated, MAX_DETAIL_CACHE);
+    state.translatedDetail = translated;
+    state.showTranslation = true;
+    state.translating = false;
+    renderDetail();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return;
+    if (state.selectedAccountId !== account.id || state.activeMessageUid !== detail.uid) return;
+    state.translating = false;
+    renderDetail();
+    toast.show(
+      err instanceof ApiClientError ? `翻译失败: ${err.message}` : '翻译邮件失败，请稍后重试',
+      'error',
+    );
   }
 }
 
@@ -741,6 +1023,32 @@ retryFailedBtn.addEventListener('click', () => {
   void runVerifyForList(targets);
 });
 
+clearFailedBtn.addEventListener('click', () => {
+  if (state.isBatchVerifying) {
+    toast.show('请先停止当前验活任务', 'info');
+    return;
+  }
+  const failedIds = new Set(
+    state.accounts.filter((a) => a.status === 'error').map((a) => a.id),
+  );
+  if (failedIds.size === 0) return;
+
+  for (const id of failedIds) {
+    invalidateAccountCaches(id);
+  }
+  state.accounts = state.accounts.filter((a) => !failedIds.has(a.id));
+  if (state.selectedAccountId && failedIds.has(state.selectedAccountId)) {
+    state.selectedAccountId = null;
+    resetMailboxAndDetail();
+  }
+  if (state.accountFilter === 'error') {
+    state.accountFilter = 'all';
+  }
+  persistAccounts();
+  renderAll();
+  toast.show(`已一键清空 ${failedIds.size} 个失败账号`, 'info');
+});
+
 exportBtn.addEventListener('click', () => {
   const hasOk = state.accounts.some((a) => a.status === 'ok');
   const text = formatAccountsForExport(state.accounts, hasOk);
@@ -762,7 +1070,7 @@ exportBtn.addEventListener('click', () => {
 
 clearLocalBtn.addEventListener('click', async () => {
   const confirmed = await confirmDialog.ask({
-    title: '清空本地数据',
+    title: '清空本地全部数据',
     message:
       '确认清空浏览器本地保存的所有邮箱账号、密码及配置吗？本工具不在服务端存储密码，清空后需要重新导入。',
     confirmLabel: '确认清空',
@@ -772,6 +1080,7 @@ clearLocalBtn.addEventListener('click', async () => {
 
   batchAbortController?.abort();
   detailCache.clear();
+  translationCache.clear();
   mailboxCache.clear();
   clearAllStoredData();
   state.accounts = [];
@@ -784,10 +1093,10 @@ clearLocalBtn.addEventListener('click', async () => {
 concurrencySelect.value = String(state.concurrency);
 concurrencySelect.addEventListener('change', () => {
   const val = Number(concurrencySelect.value);
-  if (val >= 1 && val <= 5) {
+  if (val >= 1 && val <= 12) {
     state.concurrency = val;
     saveStoredSettings({ concurrency: state.concurrency, theme: state.theme });
-    toast.show(`已设置批量验活并发度为 ${val} 路`, 'info');
+    toast.show(`已设置批量并发度为 ${val} 路`, 'info');
   }
 });
 
@@ -799,6 +1108,31 @@ themeToggleBtn.addEventListener('click', () => {
   saveStoredSettings({ concurrency: state.concurrency, theme: state.theme });
 });
 
+collapseAccountsBtn.addEventListener('click', () => setPaneCollapsed('accounts', true));
+collapseMessagesBtn.addEventListener('click', () => setPaneCollapsed('messages', true));
+collapseDetailBtn.addEventListener('click', () => setPaneCollapsed('detail', true));
+
+for (const rail of document.querySelectorAll<HTMLElement>('[data-expand-pane]')) {
+  rail.addEventListener('click', () => {
+    const pane = rail.dataset.expandPane as PaneKey | undefined;
+    if (pane) setPaneCollapsed(pane, false);
+  });
+}
+
+document.addEventListener('visibilitychange', () => {
+  syncAutoRefreshTimer();
+  const account = getSelectedAccount();
+  if (
+    document.visibilityState === 'visible' &&
+    state.autoRefresh &&
+    account?.status === 'ok' &&
+    state.page === 1
+  ) {
+    void loadMailboxPage(1, true, { silent: true });
+  }
+});
+
 installDialogLightDismissFallback();
 applyTheme(state.theme);
+applyPaneCollapseLayout();
 renderAll();

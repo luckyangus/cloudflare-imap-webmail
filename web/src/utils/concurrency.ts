@@ -67,7 +67,7 @@ export async function runBatchVerification(
 ): Promise<void> {
   if (accounts.length === 0) return;
 
-  const concurrency = Math.max(1, Math.min(5, Math.floor(concurrencyInput)));
+  const concurrency = Math.max(1, Math.min(12, Math.floor(concurrencyInput)));
   const discoverFn = deps.discoverFn ?? apiDiscover;
   const verifyFn = deps.verifyFn ?? apiVerify;
   const retryDelayMs = deps.retryDelayMs ?? 600;

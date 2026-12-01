@@ -9,6 +9,8 @@ export interface MessageListHandlers {
   onBatchDelete: () => void;
   onPageChange: (nextPage: number) => void;
   onUnreadOnlyChange: (unreadOnly: boolean) => void;
+  onSearchChange: (query: string) => void;
+  onAutoRefreshChange: (enabled: boolean) => void;
 }
 
 export interface MessageListState {
@@ -22,14 +24,35 @@ export interface MessageListState {
   selectedUids: Set<number>;
   activeMessageUid: number | null;
   unreadOnly: boolean;
+  searchQuery: string;
+  autoRefresh: boolean;
+}
+
+export function filterVisibleMessages(
+  messages: MessageSummary[],
+  unreadOnly: boolean,
+  searchQuery: string,
+): MessageSummary[] {
+  const q = searchQuery.trim().toLowerCase();
+  return messages.filter((msg) => {
+    if (unreadOnly && msg.seen) return false;
+    if (q) {
+      const subjectMatch = (msg.subject ?? '').toLowerCase().includes(q);
+      const fromMatch = (msg.from ?? '').toLowerCase().includes(q);
+      if (!subjectMatch && !fromMatch) return false;
+    }
+    return true;
+  });
 }
 
 export class MessageListPaneView {
   private accountTitleEl: HTMLElement;
   private accountServerEl: HTMLElement;
   private refreshBtn: HTMLButtonElement;
+  private searchInput: HTMLInputElement;
   private selectAllCheckbox: HTMLInputElement;
   private unreadOnlyCheckbox: HTMLInputElement;
+  private autoRefreshCheckbox: HTMLInputElement;
   private deleteBtn: HTMLButtonElement;
   private listEl: HTMLUListElement;
   private stateBannerEl: HTMLElement;
@@ -44,8 +67,10 @@ export class MessageListPaneView {
     this.accountTitleEl = root.querySelector<HTMLElement>('#mailbox-account-title')!;
     this.accountServerEl = root.querySelector<HTMLElement>('#mailbox-server-subtitle')!;
     this.refreshBtn = root.querySelector<HTMLButtonElement>('#mailbox-refresh-btn')!;
+    this.searchInput = root.querySelector<HTMLInputElement>('#message-search-input')!;
     this.selectAllCheckbox = root.querySelector<HTMLInputElement>('#mailbox-select-all')!;
     this.unreadOnlyCheckbox = root.querySelector<HTMLInputElement>('#mailbox-unread-only')!;
+    this.autoRefreshCheckbox = root.querySelector<HTMLInputElement>('#mailbox-auto-refresh')!;
     this.deleteBtn = root.querySelector<HTMLButtonElement>('#mailbox-batch-delete-btn')!;
     this.listEl = root.querySelector<HTMLUListElement>('#message-list')!;
     this.stateBannerEl = root.querySelector<HTMLElement>('#message-list-state')!;
@@ -55,11 +80,17 @@ export class MessageListPaneView {
     this.pageInfoEl = root.querySelector<HTMLElement>('#page-info-text')!;
 
     this.refreshBtn.addEventListener('click', () => this.handlers.onRefresh());
+    this.searchInput.addEventListener('input', () => {
+      this.handlers.onSearchChange(this.searchInput.value);
+    });
     this.selectAllCheckbox.addEventListener('change', () => {
       this.handlers.onToggleSelectAll(this.selectAllCheckbox.checked);
     });
     this.unreadOnlyCheckbox.addEventListener('change', () => {
       this.handlers.onUnreadOnlyChange(this.unreadOnlyCheckbox.checked);
+    });
+    this.autoRefreshCheckbox.addEventListener('change', () => {
+      this.handlers.onAutoRefreshChange(this.autoRefreshCheckbox.checked);
     });
     this.deleteBtn.addEventListener('click', () => this.handlers.onBatchDelete());
 
@@ -86,11 +117,16 @@ export class MessageListPaneView {
 
   render(state: MessageListState): void {
     this.unreadOnlyCheckbox.checked = state.unreadOnly;
+    this.autoRefreshCheckbox.checked = state.autoRefresh;
+    if (this.searchInput.value !== state.searchQuery) {
+      this.searchInput.value = state.searchQuery;
+    }
 
     if (!state.account) {
       this.accountTitleEl.textContent = '收件箱';
       this.accountServerEl.textContent = '请在左侧选择已导入的邮箱账号查看邮件';
       this.refreshBtn.disabled = true;
+      this.searchInput.disabled = true;
       this.selectAllCheckbox.disabled = true;
       this.selectAllCheckbox.checked = false;
       this.selectAllCheckbox.indeterminate = false;
@@ -116,11 +152,14 @@ export class MessageListPaneView {
       : '将通过 5 级自动寻址连接 IMAP';
 
     this.refreshBtn.disabled = state.loading;
+    this.searchInput.disabled = false;
     this.unreadOnlyCheckbox.disabled = state.loading;
 
-    const displayedMessages = state.unreadOnly
-      ? state.messages.filter((m) => !m.seen)
-      : state.messages;
+    const displayedMessages = filterVisibleMessages(
+      state.messages,
+      state.unreadOnly,
+      state.searchQuery,
+    );
 
     const allChecked =
       displayedMessages.length > 0 && displayedMessages.every((m) => state.selectedUids.has(m.uid));
@@ -172,7 +211,9 @@ export class MessageListPaneView {
       this.listEl.replaceChildren();
       this.stateBannerEl.hidden = false;
       this.stateBannerEl.className = 'pane-empty';
-      this.stateBannerEl.textContent = '当前页没有未读邮件，可取消勾选「仅未读」查看全部。';
+      this.stateBannerEl.textContent = state.searchQuery.trim()
+        ? '当前页没有匹配该关键词的邮件。'
+        : '当前页没有未读邮件，可取消勾选「仅未读」查看全部。';
       return;
     }
 

@@ -5,6 +5,7 @@ import type {
   ImapCredentials,
   MessageDetailResponseData,
   MessagesResponseData,
+  TranslateResponseData,
   VerifyResponseData,
 } from '../../../src/types';
 
@@ -88,4 +89,12 @@ export function apiDeleteMessages(
   signal?: AbortSignal,
 ): Promise<DeleteMessagesResponseData> {
   return postApi('/api/imap/messages/delete', creds, signal);
+}
+
+export function apiTranslate(
+  segments: string[],
+  targetLang = 'zh-CN',
+  signal?: AbortSignal,
+): Promise<TranslateResponseData> {
+  return postApi('/api/translate', { segments, targetLang }, signal);
 }

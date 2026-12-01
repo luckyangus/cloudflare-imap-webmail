@@ -1,4 +1,5 @@
 import type { MessageDetailResponseData } from '../../../src/types';
+import type { TranslatedEmailContent } from '../utils/translateEmail';
 import { buildSandboxedEmailSrcdoc, formatBytes, formatMailDate } from './formatters';
 
 export type BodyViewMode = 'html' | 'text';
@@ -8,6 +9,9 @@ export interface MessageDetailState {
   errorMessage: string | null;
   detail: MessageDetailResponseData | null;
   viewMode: BodyViewMode;
+  showTranslation: boolean;
+  translating: boolean;
+  translatedContent: TranslatedEmailContent | null;
 }
 
 export class MessageDetailPaneView {
@@ -22,6 +26,8 @@ export class MessageDetailPaneView {
   private dateEl: HTMLElement;
   private attachmentsRowEl: HTMLElement;
   private attachmentsListEl: HTMLUListElement;
+  private translatedBadgeEl: HTMLElement;
+  private translateBtn: HTMLButtonElement;
   private htmlModeBtn: HTMLButtonElement;
   private textModeBtn: HTMLButtonElement;
   private copySubjectBtn: HTMLButtonElement;
@@ -35,6 +41,7 @@ export class MessageDetailPaneView {
     root: HTMLElement,
     onViewModeChange: (mode: BodyViewMode) => void,
     onCopySubject: (subject: string) => void,
+    onToggleTranslate: () => void,
   ) {
     this.onViewModeChange = onViewModeChange;
     this.emptyEl = root.querySelector<HTMLElement>('#detail-empty-state')!;
@@ -48,6 +55,8 @@ export class MessageDetailPaneView {
     this.dateEl = root.querySelector<HTMLElement>('#detail-date')!;
     this.attachmentsRowEl = root.querySelector<HTMLElement>('#detail-attachments-row')!;
     this.attachmentsListEl = root.querySelector<HTMLUListElement>('#detail-attachments-list')!;
+    this.translatedBadgeEl = root.querySelector<HTMLElement>('#detail-translated-badge')!;
+    this.translateBtn = root.querySelector<HTMLButtonElement>('#detail-translate-btn')!;
     this.htmlModeBtn = root.querySelector<HTMLButtonElement>('#view-mode-html')!;
     this.textModeBtn = root.querySelector<HTMLButtonElement>('#view-mode-text')!;
     this.copySubjectBtn = root.querySelector<HTMLButtonElement>('#detail-copy-subject-btn')!;
@@ -55,6 +64,7 @@ export class MessageDetailPaneView {
     this.textPreEl = root.querySelector<HTMLPreElement>('#detail-text-pre')!;
     this.activeIframe = root.querySelector<HTMLIFrameElement>('#detail-html-iframe');
 
+    this.translateBtn.addEventListener('click', () => onToggleTranslate());
     this.htmlModeBtn.addEventListener('click', () => this.onViewModeChange('html'));
     this.textModeBtn.addEventListener('click', () => this.onViewModeChange('text'));
     this.copySubjectBtn.addEventListener('click', () => {
@@ -70,15 +80,24 @@ export class MessageDetailPaneView {
     this.activeSrcdoc = '';
   }
 
+  private resetActionButtons(): void {
+    this.translatedBadgeEl.hidden = true;
+    this.translateBtn.disabled = true;
+    this.translateBtn.textContent = '译为中文';
+    this.translateBtn.classList.remove('is-translated');
+    this.translateBtn.setAttribute('aria-pressed', 'false');
+    this.htmlModeBtn.disabled = true;
+    this.textModeBtn.disabled = true;
+    this.copySubjectBtn.disabled = true;
+  }
+
   render(state: MessageDetailState): void {
     if (state.loading) {
       this.clearIframe();
       this.contentEl.hidden = true;
       this.emptyEl.hidden = true;
       this.skeletonEl.hidden = false;
-      this.htmlModeBtn.disabled = true;
-      this.textModeBtn.disabled = true;
-      this.copySubjectBtn.disabled = true;
+      this.resetActionButtons();
       return;
     }
 
@@ -90,9 +109,7 @@ export class MessageDetailPaneView {
       this.emptyEl.hidden = false;
       this.emptyEl.className = 'pane-error';
       this.emptyEl.textContent = state.errorMessage;
-      this.htmlModeBtn.disabled = true;
-      this.textModeBtn.disabled = true;
-      this.copySubjectBtn.disabled = true;
+      this.resetActionButtons();
       return;
     }
 
@@ -102,18 +119,31 @@ export class MessageDetailPaneView {
       this.emptyEl.hidden = false;
       this.emptyEl.className = 'pane-empty';
       this.emptyEl.textContent = '点击中间列表中的任意邮件即可在此安全预览正文与附件信息。';
-      this.htmlModeBtn.disabled = true;
-      this.textModeBtn.disabled = true;
-      this.copySubjectBtn.disabled = true;
+      this.resetActionButtons();
       return;
     }
 
     const d = state.detail;
+    const isTranslated = Boolean(state.showTranslation && state.translatedContent);
+    const activeSubject = isTranslated ? state.translatedContent!.subject : d.subject;
+    const activeText = isTranslated ? state.translatedContent!.text : d.text;
+    const activeHtml = isTranslated ? state.translatedContent!.html : d.html;
+
     this.emptyEl.hidden = true;
     this.contentEl.hidden = false;
     this.copySubjectBtn.disabled = false;
 
-    this.subjectEl.textContent = d.subject || '(无主题)';
+    this.translatedBadgeEl.hidden = !isTranslated;
+    this.translateBtn.disabled = state.translating;
+    this.translateBtn.textContent = state.translating
+      ? '翻译中…'
+      : isTranslated
+        ? '显示原文'
+        : '译为中文';
+    this.translateBtn.classList.toggle('is-translated', isTranslated);
+    this.translateBtn.setAttribute('aria-pressed', isTranslated || state.translating ? 'true' : 'false');
+
+    this.subjectEl.textContent = activeSubject || '(无主题)';
     this.fromEl.textContent = d.from || '未知发件人';
     this.toEl.textContent = d.to.length > 0 ? d.to.join(', ') : '-';
 
@@ -141,7 +171,7 @@ export class MessageDetailPaneView {
       this.attachmentsListEl.replaceChildren();
     }
 
-    const hasHtml = Boolean(d.html && d.html.trim());
+    const hasHtml = Boolean(activeHtml && activeHtml.trim());
     const effectiveMode: BodyViewMode = state.viewMode === 'html' && hasHtml ? 'html' : 'text';
 
     this.htmlModeBtn.disabled = !hasHtml;
@@ -153,7 +183,7 @@ export class MessageDetailPaneView {
     this.textModeBtn.classList.toggle('is-active', effectiveMode === 'text');
 
     if (effectiveMode === 'html') {
-      const nextSrcdoc = buildSandboxedEmailSrcdoc(d.html);
+      const nextSrcdoc = buildSandboxedEmailSrcdoc(activeHtml);
       this.textPreEl.hidden = true;
       this.textPreEl.textContent = '';
 
@@ -171,7 +201,8 @@ export class MessageDetailPaneView {
     } else {
       this.clearIframe();
       this.textPreEl.hidden = false;
-      this.textPreEl.textContent = d.text || (hasHtml ? '（该邮件未附带纯文本版本，请切换到 HTML 视图查看）' : '（邮件正文为空）');
+      this.textPreEl.textContent =
+        activeText || (hasHtml ? '（该邮件未附带纯文本版本，请切换到 HTML 视图查看）' : '（邮件正文为空）');
     }
   }
 }

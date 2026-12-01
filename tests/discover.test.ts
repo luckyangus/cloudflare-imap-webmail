@@ -3,7 +3,9 @@ import {
   clearDiscoverCache,
   discoverImapServer,
   parseAutoconfigXml,
+  parseAutodiscoverXml,
   parseMxAnswers,
+  parseSpfRecords,
   parseSrvAnswers,
 } from '../src/imap/discover';
 
@@ -264,5 +266,88 @@ describe('5-level IMAP discovery', () => {
   it('ignores null MX and null SRV targets', () => {
     expect(parseMxAnswers([{ type: 15, data: '0 .' }])).toEqual([]);
     expect(parseSrvAnswers([{ type: 33, data: '0 0 0 .' }])).toEqual([]);
+  });
+
+  it('Level 4c: discovers IMAP via SPF-referenced domain SRV when direct MX is absent', async () => {
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('name=legacy-portal.example&type=TXT')) {
+        return new Response(
+          JSON.stringify({
+            Status: 0,
+            Answer: [{ type: 16, data: '"v=spf1 a:smtpout.hub.example -all"' }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('_imaps._tcp.hub.example')) {
+        return new Response(
+          JSON.stringify({
+            Status: 0,
+            Answer: [{ type: 33, data: '5 0 993 imap.cloud-provider.example.' }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ Status: 3 }), { status: 200 });
+    });
+
+    const parsed = parseSpfRecords(['v=spf1 a:smtpout.hub.example include:sendgrid.net -all'], 'legacy-portal.example');
+    expect(parsed.referencedDomains).toContain('hub.example');
+    expect(parsed.includes).not.toContain('sendgrid.net');
+
+    const res = await discoverImapServer('user@legacy-portal.example', {
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    expect(res).toEqual({
+      host: 'imap.cloud-provider.example',
+      port: 993,
+      tlsMode: 'tls',
+      source: 'srv',
+    });
+  });
+
+  it('Level 4b: parses Microsoft Autodiscover POX XML and prefers SSL 993 in autoconfig', () => {
+    const poxXml = `<?xml version="1.0" encoding="utf-8"?>
+      <Autodiscover>
+        <Response>
+          <Account>
+            <Protocol>
+              <Type>IMAP</Type>
+              <Server>imap.corp.example</Server>
+              <Port>993</Port>
+              <SSL>on</SSL>
+            </Protocol>
+          </Account>
+        </Response>
+      </Autodiscover>`;
+    expect(parseAutodiscoverXml(poxXml)).toEqual({
+      host: 'imap.corp.example',
+      port: 993,
+      tlsMode: 'tls',
+    });
+
+    const multiXml = `<clientConfig version="1.1"><emailProvider id="multi">
+      <incomingServer type="imap"><hostname>imap.multi.example</hostname><port>143</port><socketType>STARTTLS</socketType></incomingServer>
+      <incomingServer type="imap"><hostname>imaps.multi.example</hostname><port>993</port><socketType>SSL</socketType></incomingServer>
+    </emailProvider></clientConfig>`;
+    expect(parseAutoconfigXml(multiXml, 'multi.example')).toEqual({
+      host: 'imaps.multi.example',
+      port: 993,
+      tlsMode: 'tls',
+    });
+  });
+
+  it('falls back to parent domain preset for subdomain email addresses', async () => {
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ Status: 3 }), { status: 200 }));
+    const res = await discoverImapServer('vip@team.yandex.ru', {
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    expect(res).toEqual({
+      host: 'imap.yandex.com',
+      port: 993,
+      tlsMode: 'tls',
+      source: 'preset',
+    });
   });
 });

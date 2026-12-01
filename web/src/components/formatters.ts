@@ -45,6 +45,8 @@ export function getDiscoverSourceLabel(source?: DiscoverSource): string {
       return 'SRV';
     case 'autoconfig':
       return '自动发现';
+    case 'spf':
+      return 'SPF 解析';
     case 'probe':
       return '探测';
     default:

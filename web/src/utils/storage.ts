@@ -11,7 +11,7 @@ export interface AppSettings {
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
-  concurrency: 4,
+  concurrency: 8,
   theme: 'auto',
 };
 
@@ -54,7 +54,7 @@ export function loadStoredSettings(): AppSettings {
     if (!raw) return { ...DEFAULT_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     const concurrency =
-      typeof parsed.concurrency === 'number' && parsed.concurrency >= 1 && parsed.concurrency <= 5
+      typeof parsed.concurrency === 'number' && parsed.concurrency >= 1 && parsed.concurrency <= 12
         ? Math.floor(parsed.concurrency)
         : DEFAULT_SETTINGS.concurrency;
     const theme: ThemePreference =

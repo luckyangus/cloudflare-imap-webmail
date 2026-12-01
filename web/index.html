@@ -11,35 +11,38 @@
   <header class="app-header">
     <div class="brand-block">
       <div class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="2" y="4" width="20" height="16" rx="2.5" />
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="4" width="20" height="16" rx="3" />
           <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
         </svg>
       </div>
       <div class="brand-text">
-        <h1 class="app-title">Cloudflare IMAP 批量网页端</h1>
-        <p class="app-subtitle">零服务器边缘直连 · 5 级自动寻址 · 本地安全存储</p>
+        <h1 class="app-title">Cloudflare IMAP 工作台</h1>
+        <p class="app-subtitle">边缘直连 · 自动寻址 · 本地存储</p>
       </div>
+      <span class="header-stats-pill" id="global-stats-pill">0 账号</span>
     </div>
 
     <div class="header-controls">
       <div class="batch-progress-wrap" id="batch-progress-wrap" hidden>
-        <label for="batch-progress" class="progress-label" id="batch-progress-text">验活进度 0/0</label>
+        <label for="batch-progress" class="progress-label" id="batch-progress-text">验活 0/0</label>
         <progress id="batch-progress" value="0" max="100"></progress>
       </div>
 
       <div class="concurrency-field">
-        <label for="concurrency-select">并发度</label>
+        <label for="concurrency-select">并发</label>
         <select id="concurrency-select" name="concurrency">
           <option value="1">1 路</option>
           <option value="2">2 路</option>
-          <option value="3">3 路</option>
-          <option value="4" selected>4 路（推荐）</option>
-          <option value="5">5 路</option>
+          <option value="4">4 路</option>
+          <option value="6">6 路</option>
+          <option value="8" selected>8 路（推荐）</option>
+          <option value="10">10 路</option>
+          <option value="12">12 路</option>
         </select>
       </div>
 
-      <button type="button" class="btn btn-secondary" id="btn-theme-toggle" aria-label="切换配色方案">
+      <button type="button" class="btn btn-ghost" id="btn-theme-toggle" aria-label="切换配色方案">
         主题: 系统
       </button>
     </div>
@@ -47,21 +50,69 @@
     <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
   </header>
 
-  <main class="workspace-grid">
+  <main class="workspace-shell" id="workspace-shell">
     <!-- 左侧：账号管理栏 -->
     <aside class="pane pane-accounts" id="pane-accounts" aria-label="账号管理">
-      <div class="pane-header">
-        <div class="pane-title-row">
-          <h2 class="pane-title">邮箱账号</h2>
-          <span class="pane-summary" id="account-summary">共 0 个</span>
+      <button type="button" class="pane-collapsed-rail" data-expand-pane="accounts" title="展开账号栏" aria-label="展开账号栏" hidden>
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m9 18 6-6-6-6" />
+        </svg>
+        <span class="rail-label">账号列表</span>
+      </button>
+
+      <div class="sidebar-top">
+        <div class="sidebar-pane-bar">
+          <span class="pane-label-muted">账号列表</span>
+          <button type="button" class="pane-collapse-btn" id="collapse-pane-accounts" title="收起账号栏" aria-label="收起账号栏">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <path d="M9 3v18M16 15l-3-3 3-3" />
+            </svg>
+          </button>
         </div>
 
-        <div class="toolbar-actions">
-          <button type="button" class="btn btn-primary" id="btn-open-import">批量导入</button>
-          <button type="button" class="btn btn-secondary" id="btn-verify-all">全部验活</button>
-          <button type="button" class="btn btn-secondary" id="btn-retry-failed" hidden>重检异常</button>
-          <button type="button" class="btn btn-secondary" id="btn-export-accounts">导出可用</button>
-          <button type="button" class="btn btn-danger-outline" id="btn-clear-local">清空本地</button>
+        <div class="sidebar-primary-row">
+          <button type="button" class="btn btn-primary" id="btn-open-import">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+            <span>批量导入</span>
+          </button>
+          <button type="button" class="btn btn-accent-soft" id="btn-verify-all">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <polygon points="6 4 20 12 6 20 6 4" />
+            </svg>
+            <span id="verify-all-label">全部验活</span>
+          </button>
+        </div>
+
+        <div class="sidebar-utility-tray" role="toolbar" aria-label="账号快捷操作">
+          <button type="button" class="tray-btn" id="btn-retry-failed" title="重新验活异常或失败账号" disabled>
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5" />
+            </svg>
+            <span class="tray-label">重检</span>
+            <span class="tray-badge" id="retry-failed-badge" hidden>0</span>
+          </button>
+          <button type="button" class="tray-btn tray-warn" id="btn-clear-failed" title="一键清空全部已失败账号" disabled>
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11l4 4M14 11l-4 4" />
+            </svg>
+            <span class="tray-label">清失败</span>
+            <span class="tray-badge" id="clear-failed-badge" hidden>0</span>
+          </button>
+          <button type="button" class="tray-btn" id="btn-export-accounts" title="导出已连通账号（email:password）" disabled>
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />
+            </svg>
+            <span class="tray-label">导出</span>
+          </button>
+          <button type="button" class="tray-btn tray-danger" id="btn-clear-local" title="清空浏览器本地保存的全部账号" disabled>
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+            </svg>
+            <span class="tray-label">清空</span>
+          </button>
         </div>
 
         <search class="account-search-bar">
@@ -69,54 +120,89 @@
           <input
             type="search"
             id="account-search-input"
-            placeholder="过滤邮箱或 IMAP 主机..."
+            placeholder="搜索邮箱 / IMAP 主机..."
             autocorrect="off"
             autocapitalize="none"
             spellcheck="false"
           >
         </search>
 
-        <div class="filter-pills" role="group" aria-label="账号状态筛选">
-          <button type="button" class="pill-btn is-active" data-account-filter="all" aria-pressed="true">全部</button>
-          <button type="button" class="pill-btn" data-account-filter="ok" aria-pressed="false">仅看成功</button>
-          <button type="button" class="pill-btn" data-account-filter="error" aria-pressed="false">仅看失败</button>
+        <div class="sidebar-filter-row">
+          <div class="segmented-tabs" role="group" aria-label="账号状态筛选">
+            <button type="button" class="seg-tab is-active" data-account-filter="all" aria-pressed="true">全部</button>
+            <button type="button" class="seg-tab" data-account-filter="ok" aria-pressed="false">可用</button>
+            <button type="button" class="seg-tab" data-account-filter="error" aria-pressed="false">失败</button>
+          </div>
+          <span class="pane-summary" id="account-summary">0 / 0</span>
         </div>
       </div>
 
       <div class="pane-scroll">
-        <p class="pane-empty" id="account-empty-state">尚未导入账号，点击上方「批量导入」添加邮箱。</p>
+        <p class="pane-empty" id="account-empty-state">尚未导入账号，点击上方「批量导入」即可自动寻址并验活。</p>
         <ul class="account-list" id="account-list"></ul>
       </div>
     </aside>
 
     <!-- 中间：邮件列表区 -->
     <div class="pane pane-messages" id="pane-messages">
-      <div class="pane-header">
+      <button type="button" class="pane-collapsed-rail" data-expand-pane="messages" title="展开邮件列表" aria-label="展开邮件列表" hidden>
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m9 18 6-6-6-6" />
+        </svg>
+        <span class="rail-label">邮件列表</span>
+      </button>
+
+      <div class="pane-header mailbox-header">
         <div class="pane-title-row">
           <div class="mailbox-heading-wrap">
             <h2 class="pane-title" id="mailbox-account-title">收件箱</h2>
-            <p class="pane-subtitle" id="mailbox-server-subtitle">请在左侧选择已导入的邮箱账号查看邮件</p>
+            <p class="pane-subtitle" id="mailbox-server-subtitle">请在左侧选择已连通的邮箱账号</p>
           </div>
-          <button type="button" class="btn btn-secondary" id="mailbox-refresh-btn" disabled>刷新</button>
+          <div class="pane-title-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="mailbox-refresh-btn" disabled>刷新</button>
+            <button type="button" class="pane-collapse-btn" id="collapse-pane-messages" title="收起邮件列表" aria-label="收起邮件列表">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <path d="M9 3v18M16 15l-3-3 3-3" />
+              </svg>
+            </button>
+          </div>
         </div>
+
+        <search class="mailbox-search-bar">
+          <label for="message-search-input" class="visually-hidden">搜索当前页邮件发件人或主题</label>
+          <input
+            type="search"
+            id="message-search-input"
+            placeholder="搜索发件人 / 邮件主题..."
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            disabled
+          >
+        </search>
 
         <div class="mailbox-toolbar">
           <div class="mailbox-checks">
             <label class="checkbox-inline" for="mailbox-select-all">
               <input type="checkbox" id="mailbox-select-all" disabled>
-              <span>全选本页</span>
+              <span>全选</span>
             </label>
             <label class="checkbox-inline" for="mailbox-unread-only">
               <input type="checkbox" id="mailbox-unread-only" disabled>
               <span>仅未读</span>
             </label>
+            <label class="checkbox-inline" for="mailbox-auto-refresh" title="每 15 秒静默检查新邮件">
+              <input type="checkbox" id="mailbox-auto-refresh" checked>
+              <span>自动刷新</span>
+            </label>
           </div>
-          <button type="button" class="btn btn-danger btn-sm" id="mailbox-batch-delete-btn" disabled>批量删除</button>
+          <button type="button" class="btn btn-danger btn-sm" id="mailbox-batch-delete-btn" disabled>删除</button>
         </div>
       </div>
 
       <div class="pane-scroll">
-        <p class="pane-empty" id="message-list-state">选择一个账号即可分页读取 INBOX 邮件列表。</p>
+        <p class="pane-empty" id="message-list-state">选择一个账号即可查看 INBOX 邮件。</p>
         <div class="skeleton-stack" id="message-list-skeleton" aria-hidden="true" hidden>
           <div class="skeleton-row"></div>
           <div class="skeleton-row"></div>
@@ -128,27 +214,44 @@
       </div>
 
       <footer class="pane-footer">
-        <button type="button" class="btn btn-secondary btn-sm" id="page-prev-btn" disabled>上一页</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="page-prev-btn" disabled>上一页</button>
         <span class="page-info" id="page-info-text">第 0 / 0 页</span>
-        <button type="button" class="btn btn-secondary btn-sm" id="page-next-btn" disabled>下一页</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="page-next-btn" disabled>下一页</button>
       </footer>
     </div>
 
-    <!-- 右侧：邮件详情沙箱预览区 -->
+    <!-- 右侧：邮件详情阅读区 -->
     <div class="pane pane-detail" id="pane-detail">
+      <button type="button" class="pane-collapsed-rail" data-expand-pane="detail" title="展开邮件正文" aria-label="展开邮件正文" hidden>
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m15 18-6-6 6-6" />
+        </svg>
+        <span class="rail-label">邮件正文</span>
+      </button>
+
       <div class="pane-header detail-top-bar">
-        <h2 class="pane-title">邮件详情</h2>
+        <div class="detail-heading-group">
+          <h2 class="pane-title">邮件正文</h2>
+          <span class="translated-badge" id="detail-translated-badge" hidden>已译为中文</span>
+        </div>
         <div class="detail-top-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="detail-copy-subject-btn" disabled>复制主题</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="detail-translate-btn" aria-pressed="false" disabled>译为中文</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="detail-copy-subject-btn" disabled>复制主题</button>
           <div class="view-mode-switch" role="group" aria-label="正文渲染模式">
-            <button type="button" class="pill-btn is-active" id="view-mode-html" aria-pressed="true" disabled>HTML</button>
-            <button type="button" class="pill-btn" id="view-mode-text" aria-pressed="false" disabled>纯文本</button>
+            <button type="button" class="seg-tab is-active" id="view-mode-html" aria-pressed="true" disabled>HTML</button>
+            <button type="button" class="seg-tab" id="view-mode-text" aria-pressed="false" disabled>纯文本</button>
           </div>
+          <button type="button" class="pane-collapse-btn" id="collapse-pane-detail" title="收起邮件正文" aria-label="收起邮件正文">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <path d="M15 3v18M8 9l3 3-3 3" />
+            </svg>
+          </button>
         </div>
       </div>
 
       <div class="pane-scroll detail-body-scroll">
-        <p class="pane-empty" id="detail-empty-state">点击中间列表中的任意邮件即可在此安全预览正文与附件信息。</p>
+        <p class="pane-empty" id="detail-empty-state">点击中间列表中的任意邮件，在此安全沙箱中预览正文与附件。</p>
 
         <div class="skeleton-detail" id="detail-skeleton" aria-hidden="true" hidden>
           <div class="skeleton-card"></div>
@@ -199,20 +302,20 @@
     <form id="import-form" class="dialog-panel" novalidate>
       <div class="dialog-header">
         <h1 id="import-dialog-title">批量导入邮箱账号</h1>
-        <button type="button" class="btn btn-secondary btn-sm" id="import-cancel-btn">关闭</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="import-cancel-btn">关闭</button>
       </div>
 
       <div class="dialog-body">
         <div class="field-group">
           <div class="field-label-row">
-            <label for="import-textarea">账号列表（每行一条，支持混合格式）</label>
+            <label for="import-textarea">账号列表（每行一条，导入后将自动寻址并验活）</label>
             <label class="file-upload-btn" for="import-file-input">
               选择 .txt / .csv 文件
               <input type="file" id="import-file-input" accept=".txt,.csv,text/plain,text/csv" class="visually-hidden">
             </label>
           </div>
           <span class="field-hint" id="import-format-hint">
-            支持 <code>:</code>、<code>---</code>、<code>----</code>、<code>|</code>、Tab、空格，以及 <code>邮箱:密码:主机:端口</code>；空行及 <code>#</code> / <code>//</code> 注释行将自动忽略。
+            支持 <code>:</code>、<code>---</code>、<code>----</code>、<code>|</code>、Tab、空格，以及 <code>邮箱:密码:主机:端口</code>；空行及 <code>#</code> / <code>//</code> 注释行自动忽略。
           </span>
           <textarea
             id="import-textarea"
@@ -248,7 +351,7 @@
       </div>
 
       <div class="dialog-footer">
-        <button type="submit" class="btn btn-primary">导入账号</button>
+        <button type="submit" class="btn btn-primary">导入并自动验活</button>
       </div>
     </form>
   </dialog>
@@ -309,7 +412,7 @@
       </div>
 
       <div class="dialog-footer">
-        <button type="button" class="btn btn-secondary" id="edit-imap-cancel">取消</button>
+        <button type="button" class="btn btn-ghost" id="edit-imap-cancel">取消</button>
         <button type="submit" class="btn btn-primary">保存并重新验活</button>
       </div>
     </form>
@@ -325,7 +428,7 @@
         <p id="confirm-dialog-message" class="confirm-message"></p>
       </div>
       <div class="dialog-footer">
-        <button type="submit" value="cancel" class="btn btn-secondary" id="confirm-dialog-cancel" autofocus>取消</button>
+        <button type="submit" value="cancel" class="btn btn-ghost" id="confirm-dialog-cancel" autofocus>取消</button>
         <button type="submit" value="confirm" class="btn btn-danger" id="confirm-dialog-accept">确认</button>
       </div>
     </form>

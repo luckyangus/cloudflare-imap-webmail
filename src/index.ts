@@ -9,6 +9,7 @@ import {
 import { discoverImapServer } from './imap/discover';
 import { ImapAppError } from './imap/errors';
 import { cloudflareSocketConnector } from './imap/socket';
+import { translateSegments } from './translate/google';
 import type {
   ApiError,
   ApiResponse,
@@ -201,6 +202,14 @@ export async function handleWorkerRequest(
         }
         const uids = body.uids.map((item) => Number(item));
         const data = await deleteImapMessages(creds, uids, options);
+        return jsonResponse(200, { ok: true, data });
+      }
+
+      case '/api/translate': {
+        const body = await parseJsonBody<{ segments?: unknown; targetLang?: unknown }>(request);
+        const segments = Array.isArray(body.segments) ? (body.segments as string[]) : [];
+        const targetLang = typeof body.targetLang === 'string' ? body.targetLang : undefined;
+        const data = await translateSegments(segments, targetLang);
         return jsonResponse(200, { ok: true, data });
       }
 

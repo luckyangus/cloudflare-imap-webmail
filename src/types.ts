@@ -6,6 +6,7 @@ export type DiscoverSource =
   | 'mx'
   | 'srv'
   | 'autoconfig'
+  | 'spf'
   | 'probe';
 
 export type ApiErrorCode =
@@ -110,6 +111,16 @@ export interface DeleteMessagesRequest extends ImapCredentials {
 export interface DeleteMessagesResponseData {
   deletedCount: number;
   uids: number[];
+}
+
+export interface TranslateRequest {
+  segments: string[];
+  targetLang?: string;
+}
+
+export interface TranslateResponseData {
+  translations: string[];
+  targetLang: string;
 }
 
 export interface AccountItem {
