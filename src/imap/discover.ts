@@ -1,0 +1,382 @@
+import type { DiscoverResponseData, ImapServerConfig, TlsMode } from '../types';
+import { ImapAppError, extractEmailDomain, isValidEmail, isValidHost } from './errors';
+import { matchDomainPreset, matchMxHost } from './presets';
+
+interface DnsJsonAnswer {
+  name?: string;
+  type?: number;
+  TTL?: number;
+  data?: string;
+}
+
+interface DnsJsonResponse {
+  Status?: number;
+  Answer?: DnsJsonAnswer[];
+}
+
+export interface MxRecord {
+  priority: number;
+  exchange: string;
+}
+
+export interface SrvRecord {
+  priority: number;
+  weight: number;
+  port: number;
+  target: string;
+}
+
+export interface DiscoverDependencies {
+  fetchFn?: typeof fetch;
+  probeImapFn?: (config: ImapServerConfig, timeoutMs: number) => Promise<boolean>;
+  skipCache?: boolean;
+}
+
+export interface DiscoverOptions extends DiscoverDependencies {
+  explicitHost?: string;
+  explicitPort?: number;
+  explicitTlsMode?: TlsMode;
+}
+
+const DOH_ENDPOINT = 'https://cloudflare-dns.com/dns-query';
+const DOH_TIMEOUT_MS = 4000;
+const AUTOCONFIG_TIMEOUT_MS = 2500;
+const PROBE_TIMEOUT_MS = 3000;
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 500;
+
+interface CacheEntry {
+  value: DiscoverResponseData;
+  expiresAt: number;
+}
+
+const domainDiscoverCache = new Map<string, CacheEntry>();
+
+export function clearDiscoverCache(): void {
+  domainDiscoverCache.clear();
+}
+
+function getCachedDomain(domain: string): DiscoverResponseData | undefined {
+  const entry = domainDiscoverCache.get(domain);
+  if (!entry) return undefined;
+  if (Date.now() > entry.expiresAt) {
+    domainDiscoverCache.delete(domain);
+    return undefined;
+  }
+  return entry.value;
+}
+
+function setCachedDomain(domain: string, value: DiscoverResponseData): void {
+  if (domainDiscoverCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = domainDiscoverCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      domainDiscoverCache.delete(oldestKey);
+    }
+  }
+  domainDiscoverCache.set(domain, {
+    value,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  });
+}
+
+async function queryDohJson(
+  name: string,
+  type: 'MX' | 'SRV',
+  fetchFn: typeof fetch,
+): Promise<DnsJsonAnswer[]> {
+  const url = `${DOH_ENDPOINT}?name=${encodeURIComponent(name)}&type=${type}`;
+  const response = await fetchFn(url, {
+    method: 'GET',
+    headers: { Accept: 'application/dns-json' },
+    signal: AbortSignal.timeout(DOH_TIMEOUT_MS),
+  });
+
+  if (!response.ok) {
+    await response.body?.cancel();
+    return [];
+  }
+
+  const data = (await response.json()) as DnsJsonResponse;
+  if (data.Status !== 0 || !Array.isArray(data.Answer)) {
+    return [];
+  }
+  return data.Answer;
+}
+
+export function parseMxAnswers(answers: DnsJsonAnswer[]): MxRecord[] {
+  const records: MxRecord[] = [];
+  for (const ans of answers) {
+    if (ans.type !== 15 || typeof ans.data !== 'string') continue;
+    const match = /^\s*(\d+)\s+(\S+)\s*$/.exec(ans.data);
+    if (!match) continue;
+    const priority = Number(match[1]);
+    const exchange = match[2].replace(/\.$/, '').toLowerCase();
+    if (!exchange || exchange === '.') continue;
+    records.push({ priority, exchange });
+  }
+  return records.toSorted((a, b) => a.priority - b.priority);
+}
+
+export function parseSrvAnswers(answers: DnsJsonAnswer[]): SrvRecord[] {
+  const records: SrvRecord[] = [];
+  for (const ans of answers) {
+    if (ans.type !== 33 || typeof ans.data !== 'string') continue;
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(ans.data);
+    if (!match) continue;
+    const priority = Number(match[1]);
+    const weight = Number(match[2]);
+    const port = Number(match[3]);
+    const target = match[4].replace(/\.$/, '').toLowerCase();
+    if (!target || target === '.' || port <= 0 || port > 65535 || port === 25) continue;
+    records.push({ priority, weight, port, target });
+  }
+  return records.toSorted((a, b) => a.priority - b.priority || b.weight - a.weight);
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'");
+}
+
+function extractXmlTag(block: string, tagName: string): string | undefined {
+  const re = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
+  const match = re.exec(block);
+  if (!match) return undefined;
+  let value = match[1].trim();
+  const cdata = /^<!\[CDATA\[([\s\S]*?)\]\]>$/i.exec(value);
+  if (cdata) {
+    value = cdata[1].trim();
+  }
+  return decodeXmlEntities(value);
+}
+
+export function parseAutoconfigXml(xml: string, domain: string): ImapServerConfig | undefined {
+  const serverRe = /<incomingServer\b([^>]*)>([\s\S]*?)<\/incomingServer>/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = serverRe.exec(xml)) !== null) {
+    const attrs = match[1];
+    const body = match[2];
+    if (!/\btype\s*=\s*(?:"imap"|'imap')/i.test(attrs)) continue;
+
+    let hostname = extractXmlTag(body, 'hostname');
+    if (!hostname) continue;
+    hostname = hostname.replace(/%EMAILDOMAIN%/gi, domain).trim().toLowerCase();
+    if (!isValidHost(hostname)) continue;
+
+    const portRaw = extractXmlTag(body, 'port');
+    const socketTypeRaw = extractXmlTag(body, 'socketType')?.toUpperCase();
+
+    let tlsMode: TlsMode | undefined;
+    if (socketTypeRaw === 'SSL' || socketTypeRaw === 'TLS') {
+      tlsMode = 'tls';
+    } else if (socketTypeRaw === 'STARTTLS') {
+      tlsMode = 'starttls';
+    } else if (socketTypeRaw === 'PLAIN') {
+      // Skip insecure plain entries; continue looking for SSL/STARTTLS entry
+      continue;
+    }
+
+    const parsedPort = portRaw ? Number(portRaw) : undefined;
+    const port =
+      parsedPort && Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 && parsedPort !== 25
+        ? parsedPort
+        : tlsMode === 'starttls'
+          ? 143
+          : 993;
+
+    if (!tlsMode) {
+      tlsMode = port === 143 ? 'starttls' : 'tls';
+    }
+
+    return { host: hostname, port, tlsMode };
+  }
+
+  return undefined;
+}
+
+async function discoverByMx(domain: string, fetchFn: typeof fetch): Promise<ImapServerConfig | undefined> {
+  try {
+    const answers = await queryDohJson(domain, 'MX', fetchFn);
+    const records = parseMxAnswers(answers);
+    for (const record of records) {
+      const rule = matchMxHost(record.exchange);
+      if (rule) {
+        return { host: rule.host, port: rule.port, tlsMode: rule.tlsMode };
+      }
+    }
+  } catch {
+    // Fall through to Level 4
+  }
+  return undefined;
+}
+
+async function discoverBySrv(domain: string, fetchFn: typeof fetch): Promise<ImapServerConfig | undefined> {
+  try {
+    const [imapsRes, imapRes] = await Promise.allSettled([
+      queryDohJson(`_imaps._tcp.${domain}`, 'SRV', fetchFn),
+      queryDohJson(`_imap._tcp.${domain}`, 'SRV', fetchFn),
+    ]);
+
+    if (imapsRes.status === 'fulfilled') {
+      const imaps = parseSrvAnswers(imapsRes.value);
+      if (imaps.length > 0 && isValidHost(imaps[0].target)) {
+        return { host: imaps[0].target, port: imaps[0].port, tlsMode: 'tls' };
+      }
+    }
+
+    if (imapRes.status === 'fulfilled') {
+      const imap = parseSrvAnswers(imapRes.value);
+      if (imap.length > 0 && isValidHost(imap[0].target)) {
+        return { host: imap[0].target, port: imap[0].port, tlsMode: 'starttls' };
+      }
+    }
+  } catch {
+    // Fall through to Autoconfig
+  }
+  return undefined;
+}
+
+async function discoverByAutoconfig(
+  email: string,
+  domain: string,
+  fetchFn: typeof fetch,
+): Promise<ImapServerConfig | undefined> {
+  const urls = [
+    `https://autoconfig.${domain}/mail/config-v1.1.xml?emailaddress=${encodeURIComponent(email)}`,
+    `https://${domain}/.well-known/autoconfig/mail/config-v1.1.xml`,
+    `https://autoconfig.thunderbird.net/v1.1/${encodeURIComponent(domain)}`,
+  ];
+
+  for (const url of urls) {
+    try {
+      const response = await fetchFn(url, {
+        method: 'GET',
+        headers: { Accept: 'application/xml, text/xml, */*' },
+        signal: AbortSignal.timeout(AUTOCONFIG_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        continue;
+      }
+      const xml = await response.text();
+      const parsed = parseAutoconfigXml(xml, domain);
+      if (parsed) return parsed;
+    } catch {
+      // Ignore individual autoconfig failure and try next URL
+    }
+  }
+
+  return undefined;
+}
+
+async function discoverByProbe(
+  domain: string,
+  probeFn: (config: ImapServerConfig, timeoutMs: number) => Promise<boolean>,
+): Promise<ImapServerConfig | undefined> {
+  const candidates: ImapServerConfig[] = [
+    { host: `imap.${domain}`, port: 993, tlsMode: 'tls' },
+    { host: `mail.${domain}`, port: 993, tlsMode: 'tls' },
+    { host: `imap.${domain}`, port: 143, tlsMode: 'starttls' },
+  ];
+
+  for (const candidate of candidates) {
+    try {
+      const ok = await probeFn(candidate, PROBE_TIMEOUT_MS);
+      if (ok) return candidate;
+    } catch {
+      // Try next probe candidate
+    }
+  }
+
+  return undefined;
+}
+
+export async function discoverImapServer(
+  email: string,
+  options: DiscoverOptions = {},
+): Promise<DiscoverResponseData> {
+  const trimmedEmail = email.trim();
+  if (!isValidEmail(trimmedEmail)) {
+    throw new ImapAppError('INVALID_PARAMS', '邮箱格式不正确');
+  }
+
+  // Level 1: Explicit override
+  if (options.explicitHost && options.explicitHost.trim()) {
+    const host = options.explicitHost.trim();
+    if (!isValidHost(host)) {
+      throw new ImapAppError('INVALID_PARAMS', 'IMAP 主机格式不正确');
+    }
+    const tlsMode: TlsMode = options.explicitTlsMode ?? (options.explicitPort === 143 ? 'starttls' : 'tls');
+    const port = options.explicitPort ?? (tlsMode === 'starttls' ? 143 : 993);
+    return { host, port, tlsMode, source: 'manual' };
+  }
+
+  const domain = extractEmailDomain(trimmedEmail);
+  if (!isValidHost(domain)) {
+    throw new ImapAppError('INVALID_PARAMS', '邮箱域名格式不正确');
+  }
+
+  if (!options.skipCache) {
+    const cached = getCachedDomain(domain);
+    if (cached) return cached;
+  }
+
+  // Level 2: Built-in provider presets (zero network latency)
+  const preset = matchDomainPreset(domain);
+  if (preset) {
+    const result: DiscoverResponseData = {
+      host: preset.host,
+      port: preset.port,
+      tlsMode: preset.tlsMode,
+      source: 'preset',
+    };
+    if (!options.skipCache) setCachedDomain(domain, result);
+    return result;
+  }
+
+  const fetchFn = options.fetchFn ?? fetch;
+
+  // Level 3: DNS MX lookup via Cloudflare DoH
+  const mxHit = await discoverByMx(domain, fetchFn);
+  if (mxHit) {
+    const result: DiscoverResponseData = { ...mxHit, source: 'mx' };
+    if (!options.skipCache) setCachedDomain(domain, result);
+    return result;
+  }
+
+  // Level 4a: RFC 6186 DNS SRV lookup
+  const srvHit = await discoverBySrv(domain, fetchFn);
+  if (srvHit) {
+    const result: DiscoverResponseData = { ...srvHit, source: 'srv' };
+    if (!options.skipCache) setCachedDomain(domain, result);
+    return result;
+  }
+
+  // Level 4b: Thunderbird Autoconfig & Mozilla ISPDB
+  const autoconfigHit = await discoverByAutoconfig(trimmedEmail, domain, fetchFn);
+  if (autoconfigHit) {
+    const result: DiscoverResponseData = { ...autoconfigHit, source: 'autoconfig' };
+    if (!options.skipCache) setCachedDomain(domain, result);
+    return result;
+  }
+
+  // Level 5: Common subdomain TCP probe fallback
+  if (options.probeImapFn) {
+    const probeHit = await discoverByProbe(domain, options.probeImapFn);
+    if (probeHit) {
+      const result: DiscoverResponseData = { ...probeHit, source: 'probe' };
+      if (!options.skipCache) setCachedDomain(domain, result);
+      return result;
+    }
+  }
+
+  throw new ImapAppError(
+    'DISCOVER_FAILED',
+    `无法自动识别域名 ${domain} 的 IMAP 服务器，请手动填写主机与端口`,
+  );
+}

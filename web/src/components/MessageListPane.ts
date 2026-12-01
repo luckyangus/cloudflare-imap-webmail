@@ -1,0 +1,247 @@
+import type { AccountItem, MessageSummary } from '../../../src/types';
+import { formatBytes, formatMailDate } from './formatters';
+
+export interface MessageListHandlers {
+  onRefresh: () => void;
+  onToggleSelectAll: (checked: boolean) => void;
+  onToggleMessageSelection: (uid: number, checked: boolean) => void;
+  onOpenMessage: (uid: number) => void;
+  onBatchDelete: () => void;
+  onPageChange: (nextPage: number) => void;
+  onUnreadOnlyChange: (unreadOnly: boolean) => void;
+}
+
+export interface MessageListState {
+  account: AccountItem | null;
+  messages: MessageSummary[];
+  total: number;
+  page: number;
+  pageSize: number;
+  loading: boolean;
+  errorMessage: string | null;
+  selectedUids: Set<number>;
+  activeMessageUid: number | null;
+  unreadOnly: boolean;
+}
+
+export class MessageListPaneView {
+  private accountTitleEl: HTMLElement;
+  private accountServerEl: HTMLElement;
+  private refreshBtn: HTMLButtonElement;
+  private selectAllCheckbox: HTMLInputElement;
+  private unreadOnlyCheckbox: HTMLInputElement;
+  private deleteBtn: HTMLButtonElement;
+  private listEl: HTMLUListElement;
+  private stateBannerEl: HTMLElement;
+  private skeletonEl: HTMLElement;
+  private prevBtn: HTMLButtonElement;
+  private nextBtn: HTMLButtonElement;
+  private pageInfoEl: HTMLElement;
+  private handlers: MessageListHandlers;
+
+  constructor(root: HTMLElement, handlers: MessageListHandlers) {
+    this.handlers = handlers;
+    this.accountTitleEl = root.querySelector<HTMLElement>('#mailbox-account-title')!;
+    this.accountServerEl = root.querySelector<HTMLElement>('#mailbox-server-subtitle')!;
+    this.refreshBtn = root.querySelector<HTMLButtonElement>('#mailbox-refresh-btn')!;
+    this.selectAllCheckbox = root.querySelector<HTMLInputElement>('#mailbox-select-all')!;
+    this.unreadOnlyCheckbox = root.querySelector<HTMLInputElement>('#mailbox-unread-only')!;
+    this.deleteBtn = root.querySelector<HTMLButtonElement>('#mailbox-batch-delete-btn')!;
+    this.listEl = root.querySelector<HTMLUListElement>('#message-list')!;
+    this.stateBannerEl = root.querySelector<HTMLElement>('#message-list-state')!;
+    this.skeletonEl = root.querySelector<HTMLElement>('#message-list-skeleton')!;
+    this.prevBtn = root.querySelector<HTMLButtonElement>('#page-prev-btn')!;
+    this.nextBtn = root.querySelector<HTMLButtonElement>('#page-next-btn')!;
+    this.pageInfoEl = root.querySelector<HTMLElement>('#page-info-text')!;
+
+    this.refreshBtn.addEventListener('click', () => this.handlers.onRefresh());
+    this.selectAllCheckbox.addEventListener('change', () => {
+      this.handlers.onToggleSelectAll(this.selectAllCheckbox.checked);
+    });
+    this.unreadOnlyCheckbox.addEventListener('change', () => {
+      this.handlers.onUnreadOnlyChange(this.unreadOnlyCheckbox.checked);
+    });
+    this.deleteBtn.addEventListener('click', () => this.handlers.onBatchDelete());
+
+    this.prevBtn.addEventListener('click', () => {
+      this.handlers.onPageChange(Number(this.prevBtn.dataset.targetPage || '1'));
+    });
+    this.nextBtn.addEventListener('click', () => {
+      this.handlers.onPageChange(Number(this.nextBtn.dataset.targetPage || '1'));
+    });
+
+    // Keyboard arrow navigation across email rows
+    this.listEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      const target = e.target as HTMLElement | null;
+      if (!target || !target.classList.contains('message-row-btn')) return;
+      const buttons = Array.from(this.listEl.querySelectorAll<HTMLButtonElement>('.message-row-btn'));
+      const idx = buttons.indexOf(target as HTMLButtonElement);
+      if (idx === -1) return;
+      e.preventDefault();
+      const nextIdx = e.key === 'ArrowDown' ? Math.min(buttons.length - 1, idx + 1) : Math.max(0, idx - 1);
+      buttons[nextIdx]?.focus();
+    });
+  }
+
+  render(state: MessageListState): void {
+    this.unreadOnlyCheckbox.checked = state.unreadOnly;
+
+    if (!state.account) {
+      this.accountTitleEl.textContent = '收件箱';
+      this.accountServerEl.textContent = '请在左侧选择已导入的邮箱账号查看邮件';
+      this.refreshBtn.disabled = true;
+      this.selectAllCheckbox.disabled = true;
+      this.selectAllCheckbox.checked = false;
+      this.selectAllCheckbox.indeterminate = false;
+      this.unreadOnlyCheckbox.disabled = true;
+      this.deleteBtn.disabled = true;
+      this.deleteBtn.textContent = '批量删除';
+      this.prevBtn.disabled = true;
+      this.nextBtn.disabled = true;
+      this.pageInfoEl.textContent = '第 0 / 0 页';
+      this.skeletonEl.hidden = true;
+      this.listEl.replaceChildren();
+      this.stateBannerEl.hidden = false;
+      this.stateBannerEl.className = 'pane-empty';
+      this.stateBannerEl.textContent = '选择一个账号即可分页读取 INBOX 邮件列表。';
+      return;
+    }
+
+    this.accountTitleEl.textContent = state.account.email;
+    this.accountServerEl.textContent = state.account.imapHost
+      ? `${state.account.imapHost}:${state.account.imapPort ?? 993} (${
+          (state.account.tlsMode ?? 'tls').toUpperCase()
+        }) · 共 ${state.total} 封`
+      : '将通过 5 级自动寻址连接 IMAP';
+
+    this.refreshBtn.disabled = state.loading;
+    this.unreadOnlyCheckbox.disabled = state.loading;
+
+    const displayedMessages = state.unreadOnly
+      ? state.messages.filter((m) => !m.seen)
+      : state.messages;
+
+    const allChecked =
+      displayedMessages.length > 0 && displayedMessages.every((m) => state.selectedUids.has(m.uid));
+    const someChecked =
+      displayedMessages.some((m) => state.selectedUids.has(m.uid)) && !allChecked;
+
+    this.selectAllCheckbox.disabled = state.loading || displayedMessages.length === 0;
+    this.selectAllCheckbox.checked = allChecked;
+    this.selectAllCheckbox.indeterminate = someChecked;
+
+    const selectedCount = state.selectedUids.size;
+    this.deleteBtn.disabled = state.loading || selectedCount === 0;
+    this.deleteBtn.textContent = selectedCount > 0 ? `批量删除 (${selectedCount})` : '批量删除';
+
+    const totalPages = state.total > 0 ? Math.ceil(state.total / state.pageSize) : 0;
+    this.prevBtn.disabled = state.loading || state.page <= 1;
+    this.prevBtn.dataset.targetPage = String(Math.max(1, state.page - 1));
+    this.nextBtn.disabled = state.loading || totalPages === 0 || state.page >= totalPages;
+    this.nextBtn.dataset.targetPage = String(state.page + 1);
+    this.pageInfoEl.textContent =
+      totalPages > 0 ? `第 ${state.page} / ${totalPages} 页 · 共 ${state.total} 封` : '共 0 封';
+
+    if (state.loading) {
+      this.listEl.replaceChildren();
+      this.stateBannerEl.hidden = true;
+      this.skeletonEl.hidden = false;
+      return;
+    }
+
+    this.skeletonEl.hidden = true;
+
+    if (state.errorMessage) {
+      this.listEl.replaceChildren();
+      this.stateBannerEl.hidden = false;
+      this.stateBannerEl.className = 'pane-error';
+      this.stateBannerEl.textContent = state.errorMessage;
+      return;
+    }
+
+    if (state.messages.length === 0) {
+      this.listEl.replaceChildren();
+      this.stateBannerEl.hidden = false;
+      this.stateBannerEl.className = 'pane-empty';
+      this.stateBannerEl.textContent = '收件箱当前没有邮件。';
+      return;
+    }
+
+    if (displayedMessages.length === 0) {
+      this.listEl.replaceChildren();
+      this.stateBannerEl.hidden = false;
+      this.stateBannerEl.className = 'pane-empty';
+      this.stateBannerEl.textContent = '当前页没有未读邮件，可取消勾选「仅未读」查看全部。';
+      return;
+    }
+
+    this.stateBannerEl.hidden = true;
+
+    const items = displayedMessages.map((msg) => {
+      const li = document.createElement('li');
+      li.className = 'message-row';
+      if (!msg.seen) li.classList.add('is-unread');
+      if (msg.uid === state.activeMessageUid) li.classList.add('is-active');
+
+      const checkboxWrap = document.createElement('label');
+      checkboxWrap.className = 'row-checkbox-wrap';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = state.selectedUids.has(msg.uid);
+      checkbox.setAttribute('aria-label', `选择邮件 ${msg.subject || '(无主题)'}`);
+      checkbox.addEventListener('change', () => {
+        this.handlers.onToggleMessageSelection(msg.uid, checkbox.checked);
+      });
+      checkboxWrap.appendChild(checkbox);
+
+      const contentBtn = document.createElement('button');
+      contentBtn.type = 'button';
+      contentBtn.className = 'message-row-btn';
+      if (msg.uid === state.activeMessageUid) {
+        contentBtn.setAttribute('aria-current', 'true');
+      }
+      contentBtn.addEventListener('click', () => this.handlers.onOpenMessage(msg.uid));
+
+      const line1 = document.createElement('div');
+      line1.className = 'message-row-top';
+
+      const readIndicator = document.createElement('span');
+      readIndicator.className = msg.seen ? 'read-dot is-seen' : 'read-dot is-unseen';
+      readIndicator.setAttribute('aria-hidden', 'true');
+
+      const readSr = document.createElement('span');
+      readSr.className = 'visually-hidden';
+      readSr.textContent = msg.seen ? '已读' : '未读';
+
+      const fromEl = document.createElement('span');
+      fromEl.className = 'message-from';
+      fromEl.textContent = msg.from || '未知发件人';
+
+      const dateEl = document.createElement('span');
+      dateEl.className = 'message-date';
+      dateEl.textContent = formatMailDate(msg.date);
+
+      line1.append(readIndicator, readSr, fromEl, dateEl);
+
+      const line2 = document.createElement('div');
+      line2.className = 'message-row-bottom';
+
+      const subjectEl = document.createElement('span');
+      subjectEl.className = 'message-subject';
+      subjectEl.textContent = msg.subject || '(无主题)';
+
+      const sizeEl = document.createElement('span');
+      sizeEl.className = 'message-size';
+      sizeEl.textContent = formatBytes(msg.size);
+
+      line2.append(subjectEl, sizeEl);
+      contentBtn.append(line1, line2);
+
+      li.append(checkboxWrap, contentBtn);
+      return li;
+    });
+
+    this.listEl.replaceChildren(...items);
+  }
+}

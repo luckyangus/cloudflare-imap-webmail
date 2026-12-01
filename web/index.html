@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Cloudflare IMAP 批量网页端</title>
+  <link rel="stylesheet" href="/src/styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-block">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="4" width="20" height="16" rx="2.5" />
+          <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1 class="app-title">Cloudflare IMAP 批量网页端</h1>
+        <p class="app-subtitle">零服务器边缘直连 · 5 级自动寻址 · 本地安全存储</p>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <div class="batch-progress-wrap" id="batch-progress-wrap" hidden>
+        <label for="batch-progress" class="progress-label" id="batch-progress-text">验活进度 0/0</label>
+        <progress id="batch-progress" value="0" max="100"></progress>
+      </div>
+
+      <div class="concurrency-field">
+        <label for="concurrency-select">并发度</label>
+        <select id="concurrency-select" name="concurrency">
+          <option value="1">1 路</option>
+          <option value="2">2 路</option>
+          <option value="3" selected>3 路（推荐）</option>
+          <option value="4">4 路</option>
+          <option value="5">5 路</option>
+        </select>
+      </div>
+
+      <button type="button" class="btn btn-secondary" id="btn-theme-toggle" aria-label="切换配色方案">
+        主题: 系统
+      </button>
+    </div>
+
+    <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  </header>
+
+  <main class="workspace-grid">
+    <!-- 左侧：账号管理栏 -->
+    <aside class="pane pane-accounts" id="pane-accounts" aria-label="账号管理">
+      <div class="pane-header">
+        <div class="pane-title-row">
+          <h2 class="pane-title">邮箱账号</h2>
+          <span class="pane-summary" id="account-summary">共 0 个</span>
+        </div>
+
+        <div class="toolbar-actions">
+          <button type="button" class="btn btn-primary" id="btn-open-import">批量导入</button>
+          <button type="button" class="btn btn-secondary" id="btn-verify-all">全部验活</button>
+          <button type="button" class="btn btn-secondary" id="btn-retry-failed" hidden>重检异常</button>
+          <button type="button" class="btn btn-secondary" id="btn-export-accounts">导出可用</button>
+          <button type="button" class="btn btn-danger-outline" id="btn-clear-local">清空本地</button>
+        </div>
+
+        <search class="account-search-bar">
+          <label for="account-search-input" class="visually-hidden">搜索邮箱账号或服务器</label>
+          <input
+            type="search"
+            id="account-search-input"
+            placeholder="过滤邮箱或 IMAP 主机..."
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          >
+        </search>
+
+        <div class="filter-pills" role="group" aria-label="账号状态筛选">
+          <button type="button" class="pill-btn is-active" data-account-filter="all" aria-pressed="true">全部</button>
+          <button type="button" class="pill-btn" data-account-filter="ok" aria-pressed="false">仅看成功</button>
+          <button type="button" class="pill-btn" data-account-filter="error" aria-pressed="false">仅看失败</button>
+        </div>
+      </div>
+
+      <div class="pane-scroll">
+        <p class="pane-empty" id="account-empty-state">尚未导入账号，点击上方「批量导入」添加邮箱。</p>
+        <ul class="account-list" id="account-list"></ul>
+      </div>
+    </aside>
+
+    <!-- 中间：邮件列表区 -->
+    <div class="pane pane-messages" id="pane-messages">
+      <div class="pane-header">
+        <div class="pane-title-row">
+          <div class="mailbox-heading-wrap">
+            <h2 class="pane-title" id="mailbox-account-title">收件箱</h2>
+            <p class="pane-subtitle" id="mailbox-server-subtitle">请在左侧选择已导入的邮箱账号查看邮件</p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="mailbox-refresh-btn" disabled>刷新</button>
+        </div>
+
+        <div class="mailbox-toolbar">
+          <div class="mailbox-checks">
+            <label class="checkbox-inline" for="mailbox-select-all">
+              <input type="checkbox" id="mailbox-select-all" disabled>
+              <span>全选本页</span>
+            </label>
+            <label class="checkbox-inline" for="mailbox-unread-only">
+              <input type="checkbox" id="mailbox-unread-only" disabled>
+              <span>仅未读</span>
+            </label>
+          </div>
+          <button type="button" class="btn btn-danger btn-sm" id="mailbox-batch-delete-btn" disabled>批量删除</button>
+        </div>
+      </div>
+
+      <div class="pane-scroll">
+        <p class="pane-empty" id="message-list-state">选择一个账号即可分页读取 INBOX 邮件列表。</p>
+        <div class="skeleton-stack" id="message-list-skeleton" aria-hidden="true" hidden>
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row"></div>
+        </div>
+        <ul class="message-list" id="message-list"></ul>
+      </div>
+
+      <footer class="pane-footer">
+        <button type="button" class="btn btn-secondary btn-sm" id="page-prev-btn" disabled>上一页</button>
+        <span class="page-info" id="page-info-text">第 0 / 0 页</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="page-next-btn" disabled>下一页</button>
+      </footer>
+    </div>
+
+    <!-- 右侧：邮件详情沙箱预览区 -->
+    <div class="pane pane-detail" id="pane-detail">
+      <div class="pane-header detail-top-bar">
+        <h2 class="pane-title">邮件详情</h2>
+        <div class="detail-top-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="detail-copy-subject-btn" disabled>复制主题</button>
+          <div class="view-mode-switch" role="group" aria-label="正文渲染模式">
+            <button type="button" class="pill-btn is-active" id="view-mode-html" aria-pressed="true" disabled>HTML</button>
+            <button type="button" class="pill-btn" id="view-mode-text" aria-pressed="false" disabled>纯文本</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane-scroll detail-body-scroll">
+        <p class="pane-empty" id="detail-empty-state">点击中间列表中的任意邮件即可在此安全预览正文与附件信息。</p>
+
+        <div class="skeleton-detail" id="detail-skeleton" aria-hidden="true" hidden>
+          <div class="skeleton-card"></div>
+          <div class="skeleton-body"></div>
+        </div>
+
+        <article class="detail-content" id="detail-content-wrap" hidden>
+          <header class="detail-meta-card">
+            <h3 class="detail-subject" id="detail-subject">(无主题)</h3>
+            <dl class="detail-meta-grid">
+              <div class="meta-pair">
+                <dt>发件人</dt>
+                <dd id="detail-from"></dd>
+              </div>
+              <div class="meta-pair">
+                <dt>收件人</dt>
+                <dd id="detail-to"></dd>
+              </div>
+              <div class="meta-pair" id="detail-cc-row" hidden>
+                <dt>抄送</dt>
+                <dd id="detail-cc"></dd>
+              </div>
+              <div class="meta-pair">
+                <dt>时间</dt>
+                <dd id="detail-date"></dd>
+              </div>
+              <div class="meta-pair" id="detail-attachments-row" hidden>
+                <dt>附件</dt>
+                <dd>
+                  <ul class="attachment-list" id="detail-attachments-list"></ul>
+                </dd>
+              </div>
+            </dl>
+          </header>
+
+          <div class="detail-render-box">
+            <pre class="detail-text-pre" id="detail-text-pre" hidden></pre>
+          </div>
+        </article>
+      </div>
+    </div>
+  </main>
+
+  <div role="region" aria-label="操作通知" id="toast-region" class="toast-region"></div>
+
+  <!-- 批量导入模态弹窗 -->
+  <dialog id="import-dialog" closedby="any" aria-labelledby="import-dialog-title">
+    <form id="import-form" class="dialog-panel" novalidate>
+      <div class="dialog-header">
+        <h1 id="import-dialog-title">批量导入邮箱账号</h1>
+        <button type="button" class="btn btn-secondary btn-sm" id="import-cancel-btn">关闭</button>
+      </div>
+
+      <div class="dialog-body">
+        <div class="field-group">
+          <div class="field-label-row">
+            <label for="import-textarea">账号列表（每行一条，支持混合格式）</label>
+            <label class="file-upload-btn" for="import-file-input">
+              选择 .txt / .csv 文件
+              <input type="file" id="import-file-input" accept=".txt,.csv,text/plain,text/csv" class="visually-hidden">
+            </label>
+          </div>
+          <span class="field-hint" id="import-format-hint">
+            支持 <code>:</code>、<code>---</code>、<code>----</code>、<code>|</code>、Tab、空格，以及 <code>邮箱:密码:主机:端口</code>；空行及 <code>#</code> / <code>//</code> 注释行将自动忽略。
+          </span>
+          <textarea
+            id="import-textarea"
+            name="rawAccounts"
+            rows="9"
+            aria-describedby="import-format-hint import-preview-summary"
+            placeholder="user1@qq.com:authcode123&#10;user2@163.com----pass:with:colon&#10;admin@company.com|mySecret|imap.company.com|993"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          ></textarea>
+          <p class="file-status-text" id="import-file-status"></p>
+        </div>
+
+        <fieldset class="radio-fieldset">
+          <legend>重复邮箱去重策略（按小写邮箱匹配）</legend>
+          <div class="radio-row">
+            <label class="radio-option">
+              <input type="radio" name="dup-strategy" value="overwrite" checked>
+              <span>覆盖更新密码并重置状态</span>
+            </label>
+            <label class="radio-option">
+              <input type="radio" name="dup-strategy" value="skip">
+              <span>跳过已存在账号</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="import-preview-box">
+          <p id="import-preview-summary" class="preview-summary"></p>
+          <ul id="import-failure-list" class="failure-list" hidden></ul>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="submit" class="btn btn-primary">导入账号</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 手动配置 IMAP 服务器模态弹窗 -->
+  <dialog id="edit-imap-dialog" closedby="any" aria-labelledby="edit-imap-dialog-title">
+    <form id="edit-imap-form" class="dialog-panel dialog-panel-sm" novalidate>
+      <div class="dialog-header">
+        <h1 id="edit-imap-dialog-title">配置 IMAP 服务器</h1>
+      </div>
+
+      <div class="dialog-body">
+        <p class="dialog-account-badge">目标账号：<strong id="edit-imap-email"></strong></p>
+
+        <div class="field-group">
+          <label for="edit-imap-host">IMAP 服务器主机</label>
+          <input
+            type="text"
+            id="edit-imap-host"
+            name="host"
+            required
+            placeholder="例如 imap.example.com"
+            aria-describedby="edit-imap-host-error"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          >
+          <p class="field-error" id="edit-imap-host-error" aria-live="polite"></p>
+        </div>
+
+        <div class="field-group">
+          <label for="edit-imap-port">端口号</label>
+          <input
+            type="text"
+            inputmode="numeric"
+            id="edit-imap-port"
+            name="port"
+            required
+            value="993"
+            aria-describedby="edit-imap-port-error"
+          >
+          <p class="field-error" id="edit-imap-port-error" aria-live="polite"></p>
+        </div>
+
+        <fieldset class="radio-fieldset">
+          <legend>加密传输模式</legend>
+          <div class="radio-row">
+            <label class="radio-option">
+              <input type="radio" id="edit-tls-ssl" name="tlsMode" value="tls" checked>
+              <span>SSL / TLS (默认 993)</span>
+            </label>
+            <label class="radio-option">
+              <input type="radio" id="edit-tls-starttls" name="tlsMode" value="starttls">
+              <span>STARTTLS (默认 143)</span>
+            </label>
+          </div>
+        </fieldset>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-secondary" id="edit-imap-cancel">取消</button>
+        <button type="submit" class="btn btn-primary">保存并重新验活</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 危险操作二次确认模态弹窗 -->
+  <dialog id="confirm-dialog" aria-labelledby="confirm-dialog-title">
+    <form method="dialog" class="dialog-panel dialog-panel-sm">
+      <div class="dialog-header">
+        <h1 id="confirm-dialog-title">确认操作</h1>
+      </div>
+      <div class="dialog-body">
+        <p id="confirm-dialog-message" class="confirm-message"></p>
+      </div>
+      <div class="dialog-footer">
+        <button type="submit" value="cancel" class="btn btn-secondary" id="confirm-dialog-cancel" autofocus>取消</button>
+        <button type="submit" value="confirm" class="btn btn-danger" id="confirm-dialog-accept">确认</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
