@@ -223,6 +223,44 @@ describe('5-level IMAP discovery', () => {
     ).rejects.toMatchObject({ code: 'DISCOVER_FAILED' });
   });
 
+  it('Level 5: follows CNAME targets on mail.<domain> for shared-cert hosting providers', async () => {
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('type=MX')) {
+        return new Response(
+          JSON.stringify({ Status: 0, Answer: [{ type: 15, data: '10 mx.blueboard.cz.' }] }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('name=mail.custom.cz&type=A')) {
+        return new Response(
+          JSON.stringify({
+            Status: 0,
+            Answer: [
+              { type: 5, data: 'jaguar.blueboard.cz.' },
+              { type: 1, data: '178.251.187.8' },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ Status: 3 }), { status: 200 });
+    });
+
+    const probeImapFn = vi.fn(async (cfg) => cfg.host === 'jaguar.blueboard.cz' && cfg.port === 993);
+
+    const res = await discoverImapServer('user@custom.cz', {
+      fetchFn: fetchFn as unknown as typeof fetch,
+      probeImapFn,
+    });
+    expect(res).toEqual({
+      host: 'jaguar.blueboard.cz',
+      port: 993,
+      tlsMode: 'tls',
+      source: 'probe',
+    });
+  });
+
   it('ignores null MX and null SRV targets', () => {
     expect(parseMxAnswers([{ type: 15, data: '0 .' }])).toEqual([]);
     expect(parseSrvAnswers([{ type: 33, data: '0 0 0 .' }])).toEqual([]);

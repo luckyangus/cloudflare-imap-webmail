@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { classifyAuthFailureMessage } from '../src/imap/client';
+import { classifyAuthFailureMessage, probeImapGreeting } from '../src/imap/client';
 import { handleWorkerRequest } from '../src/index';
 import type { ImapSocket, SocketConnector } from '../src/imap/socket';
 
@@ -141,6 +141,11 @@ class MockImapSession {
 
     if (upper === 'STARTTLS') {
       this.pushText(`${tag} OK Begin TLS negotiation\r\n`);
+      return;
+    }
+
+    if (upper === 'NOOP') {
+      this.pushText(`${tag} OK NOOP completed\r\n`);
       return;
     }
 
@@ -474,5 +479,36 @@ describe('Worker IMAP API & client integration', () => {
     expect(classifyAuthFailureMessage('A001 NO IMAP is disabled for your account')).toContain('尚未开启 IMAP');
     expect(classifyAuthFailureMessage('A001 NO [WEBALERT] Application-specific password required')).toContain('应用专用密码');
     expect(classifyAuthFailureMessage('A001 NO SELECT Unsafe Login')).toContain('Unsafe Login');
+  });
+
+  it('verifies actual STARTTLS handshake during port 143 probeImapGreeting', async () => {
+    const { connector } = makeConnector({
+      host: 'imap.starttls.test',
+      port: 143,
+      startTlsSupported: true,
+    });
+    const ok = await probeImapGreeting(
+      { host: 'imap.starttls.test', port: 143, tlsMode: 'starttls' },
+      2000,
+      connector,
+    );
+    expect(ok).toBe(true);
+
+    const failingConnector: SocketConnector = {
+      connect() {
+        const session = new MockImapSession({ host: 'bad.cert.test', port: 143 });
+        const sock = session.createSocket('starttls');
+        sock.startTls = () => {
+          throw new Error('TLS handshake failed: invalid peer certificate: NotValidForName');
+        };
+        return sock;
+      },
+    };
+    const bad = await probeImapGreeting(
+      { host: 'bad.cert.test', port: 143, tlsMode: 'starttls' },
+      2000,
+      failingConnector,
+    );
+    expect(bad).toBe(false);
   });
 });

@@ -319,7 +319,60 @@ export async function probeImapGreeting(
     reader = new ImapStreamReader(socket.readable);
     const greeting = await reader.readResponse(timeoutMs);
     const status = typeof greeting.tokens[1] === 'string' ? greeting.tokens[1].toUpperCase() : '';
-    return greeting.tokens[0] === '*' && (status === 'OK' || status === 'PREAUTH');
+    if (greeting.tokens[0] !== '*' || (status !== 'OK' && status !== 'PREAUTH')) {
+      return false;
+    }
+
+    if (config.tlsMode === 'starttls') {
+      // Verify actual STARTTLS certificate & TLS handshake before accepting port 143 as valid
+      const writer = socket.writable.getWriter();
+      try {
+        await withTimeout(
+          writer.write(textEncoder.encode('P001 STARTTLS\r\n')),
+          timeoutMs,
+          () => new ImapAppError('CONNECT_TIMEOUT', '探测 STARTTLS 超时'),
+        );
+      } finally {
+        try {
+          writer.releaseLock();
+        } catch {
+          // Ignore
+        }
+      }
+
+      const startTlsResp = await reader.readResponse(timeoutMs);
+      if (
+        startTlsResp.tokens[0] !== 'P001' ||
+        String(startTlsResp.tokens[1]).toUpperCase() !== 'OK'
+      ) {
+        return false;
+      }
+
+      reader.releaseLock();
+      const secureSocket = socket.startTls();
+      socket = secureSocket;
+      reader = new ImapStreamReader(secureSocket.readable);
+
+      const secureWriter = secureSocket.writable.getWriter();
+      try {
+        await withTimeout(
+          secureWriter.write(textEncoder.encode('P002 NOOP\r\n')),
+          timeoutMs,
+          () => new ImapAppError('CONNECT_TIMEOUT', '探测 STARTTLS 握手超时'),
+        );
+      } finally {
+        try {
+          secureWriter.releaseLock();
+        } catch {
+          // Ignore
+        }
+      }
+
+      const noopResp = await reader.readResponse(timeoutMs);
+      return noopResp.tokens[0] === 'P002' && String(noopResp.tokens[1]).toUpperCase() === 'OK';
+    }
+
+    return true;
   } catch {
     return false;
   } finally {
@@ -497,6 +550,15 @@ async function withImapSession<T>(
 
     const totalMessages = parseExistsCount(selectRes.untagged);
     return await handler({ conn, config, totalMessages });
+  } catch (err) {
+    if (err instanceof ImapAppError) throw err;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new ImapAppError(
+      'CONNECT_REFUSED',
+      `连接 ${config.host}:${config.port} 中断或 TLS 证书校验失败（如证书域名不匹配，请点击「配置」填写服务商真实主机名）`,
+      rawMsg,
+      { cause: err },
+    );
   } finally {
     await conn.sendLogoutFast();
     await conn.close();

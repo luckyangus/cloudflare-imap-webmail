@@ -81,7 +81,7 @@ function setCachedDomain(domain: string, value: DiscoverResponseData): void {
 
 async function queryDohJson(
   name: string,
-  type: 'MX' | 'SRV',
+  type: 'MX' | 'SRV' | 'A',
   fetchFn: typeof fetch,
   parentSignal?: AbortSignal,
 ): Promise<DnsJsonAnswer[]> {
@@ -106,6 +106,32 @@ async function queryDohJson(
     return [];
   }
   return data.Answer;
+}
+
+export function parseCnameTarget(answers: DnsJsonAnswer[]): string | undefined {
+  let target: string | undefined;
+  for (const ans of answers) {
+    if (ans.type === 5 && typeof ans.data === 'string') {
+      const clean = ans.data.replace(/\.$/, '').trim().toLowerCase();
+      if (clean && isValidHost(clean)) {
+        target = clean;
+      }
+    }
+  }
+  return target;
+}
+
+function extractBaseDomain(host: string): string {
+  const parts = host.toLowerCase().split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const lastTwo = parts.slice(-2).join('.');
+  const secondLevelCcTlds = new Set([
+    'co.uk', 'org.uk', 'co.jp', 'ne.jp', 'com.cn', 'net.cn', 'org.cn', 'com.hk', 'com.tw', 'com.au',
+  ]);
+  if (secondLevelCcTlds.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
 }
 
 export function parseMxAnswers(answers: DnsJsonAnswer[]): MxRecord[] {
@@ -297,45 +323,69 @@ async function discoverByAutoconfigParallel(
 }
 
 /**
- * Probes up to 5 common IMAP endpoints concurrently (<6 Worker connection limit),
- * choosing the highest-priority endpoint that returns a valid `* OK` IMAP greeting.
+ * Probes common IMAP endpoints in small concurrent batches (<=4 per batch, well under Cloudflare's 6-connection cap),
+ * following CNAME targets (e.g. mail.custom.cz -> jaguar.blueboard.cz) and MX provider base domains before STARTTLS 143.
  */
 async function discoverByProbeParallel(
   domain: string,
   mxHosts: string[],
+  fetchFn: typeof fetch,
   probeFn: (config: ImapServerConfig, timeoutMs: number) => Promise<boolean>,
 ): Promise<ImapServerConfig | undefined> {
-  const candidates: ImapServerConfig[] = [
-    { host: `imap.${domain}`, port: 993, tlsMode: 'tls' },
-    { host: `mail.${domain}`, port: 993, tlsMode: 'tls' },
-  ];
+  const [imapARes, mailARes] = await Promise.allSettled([
+    queryDohJson(`imap.${domain}`, 'A', fetchFn),
+    queryDohJson(`mail.${domain}`, 'A', fetchFn),
+  ]);
 
-  // If the primary MX exchange host is self-hosted (e.g. mail2.domain.com or mx.domain.com),
-  // include it as a 993 TLS probe candidate as well.
-  const firstMx = mxHosts[0];
-  if (
-    firstMx &&
-    isValidHost(firstMx) &&
-    firstMx !== `imap.${domain}` &&
-    firstMx !== `mail.${domain}`
-  ) {
-    candidates.push({ host: firstMx, port: 993, tlsMode: 'tls' });
+  const candidates: ImapServerConfig[] = [];
+  const seenKeys = new Set<string>();
+  const addCandidate = (cfg: ImapServerConfig) => {
+    if (!isValidHost(cfg.host)) return;
+    const key = `${cfg.host}:${cfg.port}:${cfg.tlsMode}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      candidates.push(cfg);
+    }
+  };
+
+  addCandidate({ host: `imap.${domain}`, port: 993, tlsMode: 'tls' });
+  addCandidate({ host: `mail.${domain}`, port: 993, tlsMode: 'tls' });
+
+  // CNAME targets (shared hosting providers often host SSL cert on the CNAME target, not the customer domain)
+  if (imapARes.status === 'fulfilled') {
+    const cname = parseCnameTarget(imapARes.value);
+    if (cname) addCandidate({ host: cname, port: 993, tlsMode: 'tls' });
+  }
+  if (mailARes.status === 'fulfilled') {
+    const cname = parseCnameTarget(mailARes.value);
+    if (cname) addCandidate({ host: cname, port: 993, tlsMode: 'tls' });
   }
 
-  candidates.push(
-    { host: `imap.${domain}`, port: 143, tlsMode: 'starttls' },
-    { host: `mail.${domain}`, port: 143, tlsMode: 'starttls' },
-  );
+  // Provider base domain inferred from MX record (e.g. mx.blueboard.cz -> mail.blueboard.cz / imap.blueboard.cz)
+  const firstMx = mxHosts[0];
+  if (firstMx && isValidHost(firstMx)) {
+    const mxBase = extractBaseDomain(firstMx);
+    if (mxBase && mxBase !== domain) {
+      addCandidate({ host: `imap.${mxBase}`, port: 993, tlsMode: 'tls' });
+      addCandidate({ host: `mail.${mxBase}`, port: 993, tlsMode: 'tls' });
+    }
+    addCandidate({ host: firstMx, port: 993, tlsMode: 'tls' });
+  }
 
-  const uniqueCandidates = candidates.slice(0, 5);
-  const results = await Promise.allSettled(
-    uniqueCandidates.map((candidate) => probeFn(candidate, PROBE_TIMEOUT_MS)),
-  );
+  addCandidate({ host: `imap.${domain}`, port: 143, tlsMode: 'starttls' });
+  addCandidate({ host: `mail.${domain}`, port: 143, tlsMode: 'starttls' });
 
-  for (let i = 0; i < uniqueCandidates.length; i++) {
-    const res = results[i];
-    if (res.status === 'fulfilled' && res.value) {
-      return uniqueCandidates[i];
+  const BATCH_SIZE = 4;
+  for (let start = 0; start < candidates.length; start += BATCH_SIZE) {
+    const batch = candidates.slice(start, start + BATCH_SIZE);
+    const results = await Promise.allSettled(
+      batch.map((candidate) => probeFn(candidate, PROBE_TIMEOUT_MS)),
+    );
+    for (let i = 0; i < batch.length; i++) {
+      const res = results[i];
+      if (res.status === 'fulfilled' && res.value) {
+        return batch[i];
+      }
     }
   }
 
@@ -402,9 +452,9 @@ export async function discoverImapServer(
     return result;
   }
 
-  // Level 5: Parallel subdomain/MX TCP probe fallback
+  // Level 5: Parallel subdomain/CNAME/MX TCP probe fallback
   if (options.probeImapFn) {
-    const probeHit = await discoverByProbeParallel(domain, mxHosts, options.probeImapFn);
+    const probeHit = await discoverByProbeParallel(domain, mxHosts, fetchFn, options.probeImapFn);
     if (probeHit) {
       const result: DiscoverResponseData = { ...probeHit, source: 'probe' };
       if (!options.skipCache) setCachedDomain(domain, result);
