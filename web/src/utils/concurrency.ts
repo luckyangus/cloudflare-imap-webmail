@@ -1,10 +1,11 @@
+import { matchDomainPreset } from '../../../src/imap/presets';
 import type { AccountItem, DiscoverResponseData, VerifyResponseData } from '../../../src/types';
 import { ApiClientError, apiDiscover, apiVerify } from './api';
 
 export interface VerifyQueueCallbacks {
   onAccountStart: (id: string) => void;
   onAccountSuccess: (id: string, result: VerifyResponseData) => void;
-  onAccountError: (id: string, code: string, message: string) => void;
+  onAccountError: (id: string, code: string, message: string, detail?: string) => void;
   onProgress?: (completed: number, total: number) => void;
 }
 
@@ -37,6 +38,26 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * Populates built-in provider IMAP settings synchronously at 0 ms so imported rows
+ * show their resolved IMAP server immediately even before network verification starts.
+ */
+export function applyPresetDiscoveryLocally(accounts: AccountItem[]): AccountItem[] {
+  return accounts.map((acc) => {
+    if (acc.imapHost) return acc;
+    const domain = getDomain(acc.email);
+    const preset = domain ? matchDomainPreset(domain) : undefined;
+    if (!preset) return acc;
+    return {
+      ...acc,
+      imapHost: preset.host,
+      imapPort: preset.port,
+      tlsMode: preset.tlsMode,
+      discoverSource: 'preset',
+    };
+  });
+}
+
 export async function runBatchVerification(
   accounts: AccountItem[],
   concurrencyInput: number,
@@ -49,9 +70,20 @@ export async function runBatchVerification(
   const concurrency = Math.max(1, Math.min(5, Math.floor(concurrencyInput)));
   const discoverFn = deps.discoverFn ?? apiDiscover;
   const verifyFn = deps.verifyFn ?? apiVerify;
-  const retryDelayMs = deps.retryDelayMs ?? 800;
+  const retryDelayMs = deps.retryDelayMs ?? 600;
 
-  // Share a single discovery promise per domain so same-domain accounts don't duplicate DNS/probes
+  // Count unknown domains in this batch:
+  // - Preset domains resolve locally at 0ms.
+  // - Single-account unknown domains let /api/imap/verify discover + login in 1 HTTP round-trip.
+  // - Multi-account unknown domains share 1 /api/imap/discover Promise before verifying each account.
+  const unknownDomainCounts = new Map<string, number>();
+  for (const acc of accounts) {
+    if (acc.imapHost) continue;
+    const domain = getDomain(acc.email);
+    if (!domain || matchDomainPreset(domain)) continue;
+    unknownDomainCounts.set(domain, (unknownDomainCounts.get(domain) ?? 0) + 1);
+  }
+
   const domainDiscoveryCache = new Map<string, Promise<DiscoverResponseData | null>>();
 
   const resolveDomainConfig = (email: string): Promise<DiscoverResponseData | null> => {
@@ -81,12 +113,21 @@ export async function runBatchVerification(
       let preDiscoveredSource = account.discoverSource;
 
       if (!host) {
-        const discovered = await resolveDomainConfig(account.email);
-        if (discovered) {
-          host = discovered.host;
-          port = discovered.port;
-          tlsMode = discovered.tlsMode;
-          preDiscoveredSource = discovered.source;
+        const domain = getDomain(account.email);
+        const preset = domain ? matchDomainPreset(domain) : undefined;
+        if (preset) {
+          host = preset.host;
+          port = preset.port;
+          tlsMode = preset.tlsMode;
+          preDiscoveredSource = 'preset';
+        } else if ((unknownDomainCounts.get(domain) ?? 0) > 1) {
+          const discovered = await resolveDomainConfig(account.email);
+          if (discovered) {
+            host = discovered.host;
+            port = discovered.port;
+            tlsMode = discovered.tlsMode;
+            preDiscoveredSource = discovered.source;
+          }
         }
       }
 
@@ -114,19 +155,21 @@ export async function runBatchVerification(
         }
       }
 
+      const preservedSource =
+        preDiscoveredSource && preDiscoveredSource !== 'manual' && result.discoverSource === 'manual'
+          ? preDiscoveredSource
+          : result.discoverSource;
+
       callbacks.onAccountSuccess(account.id, {
         ...result,
-        discoverSource:
-          preDiscoveredSource && result.discoverSource === 'manual' && !account.imapHost
-            ? preDiscoveredSource
-            : result.discoverSource,
+        discoverSource: preservedSource,
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
       if (err instanceof ApiClientError) {
-        callbacks.onAccountError(account.id, err.code, err.message);
+        callbacks.onAccountError(account.id, err.code, err.message, err.detail);
       } else {
         callbacks.onAccountError(
           account.id,

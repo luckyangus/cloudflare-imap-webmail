@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { classifyAuthFailureMessage } from '../src/imap/client';
 import { handleWorkerRequest } from '../src/index';
 import type { ImapSocket, SocketConnector } from '../src/imap/socket';
 
@@ -205,6 +206,11 @@ class MockImapSession {
       if (upper.includes('RFC822.SIZE')) {
         this.pushText(`* 1 FETCH (UID ${msg.uid} RFC822.SIZE ${msg.size})\r\n`);
         this.pushText(`${tag} OK UID FETCH completed\r\n`);
+        return;
+      }
+      if (msg.size > 5 * 1024 * 1024) {
+        // Simulate server advertising >5MB literal size before streaming bytes
+        this.pushText(`* 1 FETCH (UID ${msg.uid} BODY[] {${msg.size}}\r\n`);
         return;
       }
       const rawBytes = this.encoder.encode(msg.rawRfc822);
@@ -461,5 +467,12 @@ describe('Worker IMAP API & client integration', () => {
     });
     const crossSiteRes = await handleWorkerRequest(crossSiteReq, {}, { connector });
     expect(crossSiteRes.status).toBe(403);
+  });
+
+  it('classifies IMAP login failure details into clear Chinese error reasons', () => {
+    expect(classifyAuthFailureMessage('A001 NO [AUTHENTICATIONFAILED] Invalid credentials')).toContain('密码或授权码不正确');
+    expect(classifyAuthFailureMessage('A001 NO IMAP is disabled for your account')).toContain('尚未开启 IMAP');
+    expect(classifyAuthFailureMessage('A001 NO [WEBALERT] Application-specific password required')).toContain('应用专用密码');
+    expect(classifyAuthFailureMessage('A001 NO SELECT Unsafe Login')).toContain('Unsafe Login');
   });
 });

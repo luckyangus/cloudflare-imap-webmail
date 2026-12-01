@@ -1,4 +1,8 @@
-import type { AccountItem, MessageDetailResponseData, MessageSummary } from '../../src/types';
+import type {
+  AccountItem,
+  MessageDetailResponseData,
+  MessageSummary,
+} from '../../src/types';
 import { AccountSidebarView, type AccountFilter } from './components/AccountSidebar';
 import {
   createConfirmDialogController,
@@ -12,11 +16,10 @@ import { ToastManager } from './components/Toast';
 import {
   ApiClientError,
   apiDeleteMessages,
-  apiDiscover,
   apiFetchMessageDetail,
   apiFetchMessages,
 } from './utils/api';
-import { runBatchVerification } from './utils/concurrency';
+import { applyPresetDiscoveryLocally, runBatchVerification } from './utils/concurrency';
 import { mergeImportedAccounts } from './utils/importParser';
 import {
   clearAllStoredData,
@@ -29,6 +32,8 @@ import {
 } from './utils/storage';
 
 const PAGE_SIZE = 20;
+const MAX_DETAIL_CACHE = 60;
+const MAX_MAILBOX_CACHE = 40;
 
 interface AppState {
   accounts: AccountItem[];
@@ -55,7 +60,7 @@ interface AppState {
 const initialSettings = loadStoredSettings();
 
 const state: AppState = {
-  accounts: loadStoredAccounts(),
+  accounts: applyPresetDiscoveryLocally(loadStoredAccounts()),
   selectedAccountId: null,
   accountFilter: 'all',
   accountSearch: '',
@@ -75,6 +80,9 @@ const state: AppState = {
   detail: null,
   bodyViewMode: 'html',
 };
+
+const detailCache = new Map<string, MessageDetailResponseData>();
+const mailboxCache = new Map<string, { total: number; page: number; messages: MessageSummary[] }>();
 
 let batchAbortController: AbortController | null = null;
 let mailboxAbortController: AbortController | null = null;
@@ -96,6 +104,26 @@ const clearLocalBtn = document.getElementById('btn-clear-local') as HTMLButtonEl
 const detailPaneEl = document.getElementById('pane-detail')!;
 
 const toast = new ToastManager(toastRegionEl, announcerEl);
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+function invalidateAccountCaches(accountId: string): void {
+  const prefix = `${accountId}:`;
+  for (const key of Array.from(mailboxCache.keys())) {
+    if (key.startsWith(prefix)) mailboxCache.delete(key);
+  }
+  for (const key of Array.from(detailCache.keys())) {
+    if (key.startsWith(prefix)) detailCache.delete(key);
+  }
+}
 
 function applyTheme(theme: ThemePreference): void {
   const root = document.documentElement;
@@ -167,6 +195,7 @@ const sidebarView = new AccountSidebarView(document.getElementById('pane-account
   },
   onDeleteAccount: (id) => {
     const removed = state.accounts.find((a) => a.id === id);
+    invalidateAccountCaches(id);
     state.accounts = state.accounts.filter((a) => a.id !== id);
     if (state.selectedAccountId === id) {
       state.selectedAccountId = null;
@@ -188,7 +217,10 @@ const sidebarView = new AccountSidebarView(document.getElementById('pane-account
 
 const listView = new MessageListPaneView(document.getElementById('pane-messages')!, {
   onRefresh: () => {
-    void loadMailboxPage(state.page);
+    if (state.selectedAccountId) {
+      invalidateAccountCaches(state.selectedAccountId);
+    }
+    void loadMailboxPage(state.page, true);
   },
   onToggleSelectAll: (checked) => {
     const visible = state.unreadOnly ? state.messages.filter((m) => !m.seen) : state.messages;
@@ -237,7 +269,10 @@ const importDialog = createImportDialogController(
   document.getElementById('import-dialog') as HTMLDialogElement,
   ({ result, strategy }) => {
     const merged = mergeImportedAccounts(state.accounts, result.entries, strategy);
-    state.accounts = merged.accounts;
+    state.accounts = applyPresetDiscoveryLocally(merged.accounts);
+    for (const entry of result.entries) {
+      invalidateAccountCaches(entry.email.trim().toLowerCase());
+    }
     persistAccounts();
 
     if (!state.selectedAccountId && state.accounts.length > 0) {
@@ -245,16 +280,30 @@ const importDialog = createImportDialogController(
     }
 
     renderAll();
+
+    // Auto-discover & auto-verify newly imported / updated accounts immediately (zero manual clicks)
+    const importedEmailSet = new Set(result.entries.map((e) => e.email.trim().toLowerCase()));
+    const toAutoCheck = state.accounts.filter(
+      (acc) => importedEmailSet.has(acc.id) && acc.status === 'idle',
+    );
+
     toast.show(
-      `导入完成：新增 ${merged.addedCount} 个，更新 ${merged.updatedCount} 个，跳过 ${merged.skippedCount} 个`,
+      `已导入 ${merged.addedCount} 个，更新 ${merged.updatedCount} 个${
+        merged.skippedCount > 0 ? `，跳过 ${merged.skippedCount} 个` : ''
+      }${toAutoCheck.length > 0 ? '，正在自动寻址并验活…' : ''}`,
       'success',
     );
+
+    if (toAutoCheck.length > 0 && !state.isBatchVerifying) {
+      void runVerifyForList(toAutoCheck);
+    }
   },
 );
 
 const editImapDialog = createEditImapDialogController(
   document.getElementById('edit-imap-dialog') as HTMLDialogElement,
   ({ accountId, host, port, tlsMode }) => {
+    invalidateAccountCaches(accountId);
     updateAccountById(accountId, (item) => ({
       ...item,
       imapHost: host,
@@ -264,6 +313,7 @@ const editImapDialog = createEditImapDialogController(
       status: 'idle',
       errorCode: undefined,
       errorMessage: undefined,
+      errorDetail: undefined,
     }));
     renderAll();
     if (state.isBatchVerifying) {
@@ -377,6 +427,7 @@ async function runVerifyForList(targets: AccountItem[]): Promise<void> {
             status: 'checking',
             errorCode: undefined,
             errorMessage: undefined,
+            errorDetail: undefined,
           }));
           renderSidebar();
         },
@@ -391,6 +442,7 @@ async function runVerifyForList(targets: AccountItem[]): Promise<void> {
             status: 'ok',
             errorCode: undefined,
             errorMessage: undefined,
+            errorDetail: undefined,
             totalMessages: res.totalMessages,
             lastCheckedAt: Date.now(),
           }));
@@ -398,20 +450,21 @@ async function runVerifyForList(targets: AccountItem[]): Promise<void> {
             state.totalMessages = res.totalMessages;
             if (state.messagesError || state.messages.length === 0) {
               state.messagesError = null;
-              void loadMailboxPage(1);
+              void loadMailboxPage(1, true);
             } else {
               renderMessageList();
             }
           }
           renderSidebar();
         },
-        onAccountError: (id, code, message) => {
+        onAccountError: (id, code, message, detail) => {
           errDelta++;
           updateAccountById(id, (item) => ({
             ...item,
             status: 'error',
             errorCode: code,
             errorMessage: message,
+            errorDetail: detail,
             lastCheckedAt: Date.now(),
           }));
           renderSidebar();
@@ -431,7 +484,6 @@ async function runVerifyForList(targets: AccountItem[]): Promise<void> {
       );
     }
   } finally {
-    // Reset any unfinished 'checking' accounts back to 'idle' if aborted mid-flight
     state.accounts = state.accounts.map((acc) =>
       acc.status === 'checking' ? { ...acc, status: 'idle' } : acc,
     );
@@ -450,9 +502,24 @@ async function selectAccount(id: string): Promise<void> {
   await loadMailboxPage(1);
 }
 
-async function loadMailboxPage(page: number): Promise<void> {
+async function loadMailboxPage(page: number, forceRefresh = false): Promise<void> {
   const account = getSelectedAccount();
   if (!account) return;
+
+  const cacheKey = `${account.id}:${page}`;
+  if (!forceRefresh) {
+    const cached = mailboxCache.get(cacheKey);
+    if (cached) {
+      state.page = cached.page;
+      state.totalMessages = cached.total;
+      state.messages = cached.messages;
+      state.messagesLoading = false;
+      state.messagesError = null;
+      state.selectedUids.clear();
+      renderMessageList();
+      return;
+    }
+  }
 
   mailboxAbortController?.abort();
   mailboxAbortController = new AbortController();
@@ -465,36 +532,13 @@ async function loadMailboxPage(page: number): Promise<void> {
   renderMessageList();
 
   try {
-    let host = account.imapHost;
-    let port = account.imapPort;
-    let tlsMode = account.tlsMode;
-    let discoverSource = account.discoverSource;
-
-    if (!host) {
-      const discovered = await apiDiscover(account.email, signal);
-      if (signal.aborted || state.selectedAccountId !== account.id) return;
-      host = discovered.host;
-      port = discovered.port;
-      tlsMode = discovered.tlsMode;
-      discoverSource = discovered.source;
-      updateAccountById(account.id, (item) => ({
-        ...item,
-        imapHost: host,
-        imapPort: port,
-        tlsMode,
-        discoverSource,
-      }));
-      renderSidebar();
-      renderMessageList();
-    }
-
     const res = await apiFetchMessages(
       {
         email: account.email,
         password: account.password,
-        host,
-        port,
-        tlsMode,
+        host: account.imapHost,
+        port: account.imapPort,
+        tlsMode: account.tlsMode,
         page,
         pageSize: PAGE_SIZE,
       },
@@ -508,11 +552,25 @@ async function loadMailboxPage(page: number): Promise<void> {
     state.page = res.page;
     state.messagesLoading = false;
 
+    setBoundedCache(
+      mailboxCache,
+      cacheKey,
+      { total: res.total, page: res.page, messages: res.messages },
+      MAX_MAILBOX_CACHE,
+    );
+
     updateAccountById(account.id, (item) => ({
       ...item,
+      imapHost: res.host ?? item.imapHost,
+      imapPort: res.port ?? item.imapPort,
+      tlsMode: res.tlsMode ?? item.tlsMode,
+      discoverSource: item.discoverSource && item.discoverSource !== 'manual'
+        ? item.discoverSource
+        : res.discoverSource ?? item.discoverSource,
       status: 'ok',
       errorCode: undefined,
       errorMessage: undefined,
+      errorDetail: undefined,
       totalMessages: res.total,
       lastCheckedAt: Date.now(),
     }));
@@ -532,6 +590,7 @@ async function loadMailboxPage(page: number): Promise<void> {
         status: 'error',
         errorCode: err.code,
         errorMessage: err.message,
+        errorDetail: err.detail,
         lastCheckedAt: Date.now(),
       }));
       renderSidebar();
@@ -545,6 +604,20 @@ async function loadMessageDetail(uid: number): Promise<void> {
   if (!account) return;
 
   detailAbortController?.abort();
+
+  const cacheKey = `${account.id}:${uid}`;
+  const cached = detailCache.get(cacheKey);
+  if (cached) {
+    state.activeMessageUid = uid;
+    state.detail = cached;
+    state.detailLoading = false;
+    state.detailError = null;
+    state.bodyViewMode = cached.html && cached.html.trim() ? 'html' : 'text';
+    renderMessageList();
+    renderDetail();
+    return;
+  }
+
   detailAbortController = new AbortController();
   const signal = detailAbortController.signal;
 
@@ -570,12 +643,15 @@ async function loadMessageDetail(uid: number): Promise<void> {
     if (signal.aborted || state.selectedAccountId !== account.id) return;
 
     const listDate = state.messages.find((m) => m.uid === uid)?.date ?? '';
-    state.detail = {
+    const enriched: MessageDetailResponseData = {
       ...detail,
       date: detail.date || listDate,
     };
+
+    setBoundedCache(detailCache, cacheKey, enriched, MAX_DETAIL_CACHE);
+    state.detail = enriched;
     state.detailLoading = false;
-    state.bodyViewMode = detail.html && detail.html.trim() ? 'html' : 'text';
+    state.bodyViewMode = enriched.html && enriched.html.trim() ? 'html' : 'text';
     renderDetail();
 
     if (window.innerWidth <= 760) {
@@ -621,6 +697,8 @@ async function handleBatchDelete(): Promise<void> {
       uids,
     });
 
+    invalidateAccountCaches(account.id);
+
     if (state.activeMessageUid !== null && res.uids.includes(state.activeMessageUid)) {
       state.activeMessageUid = null;
       state.detail = null;
@@ -633,7 +711,7 @@ async function handleBatchDelete(): Promise<void> {
     const targetPage = Math.min(state.page, maxPage);
 
     toast.show(`已永久删除 ${res.deletedCount} 封邮件`, 'success');
-    await loadMailboxPage(targetPage);
+    await loadMailboxPage(targetPage, true);
   } catch (err) {
     state.messagesLoading = false;
     state.messagesError =
@@ -693,6 +771,8 @@ clearLocalBtn.addEventListener('click', async () => {
   if (!confirmed) return;
 
   batchAbortController?.abort();
+  detailCache.clear();
+  mailboxCache.clear();
   clearAllStoredData();
   state.accounts = [];
   state.selectedAccountId = null;

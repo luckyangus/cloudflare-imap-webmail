@@ -39,9 +39,9 @@ export interface DiscoverOptions extends DiscoverDependencies {
 }
 
 const DOH_ENDPOINT = 'https://cloudflare-dns.com/dns-query';
-const DOH_TIMEOUT_MS = 4000;
-const AUTOCONFIG_TIMEOUT_MS = 2500;
-const PROBE_TIMEOUT_MS = 3000;
+const DOH_TIMEOUT_MS = 2500;
+const AUTOCONFIG_TIMEOUT_MS = 2000;
+const PROBE_TIMEOUT_MS = 2000;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 500;
 
@@ -83,12 +83,17 @@ async function queryDohJson(
   name: string,
   type: 'MX' | 'SRV',
   fetchFn: typeof fetch,
+  parentSignal?: AbortSignal,
 ): Promise<DnsJsonAnswer[]> {
   const url = `${DOH_ENDPOINT}?name=${encodeURIComponent(name)}&type=${type}`;
+  const signal = parentSignal
+    ? AbortSignal.any([parentSignal, AbortSignal.timeout(DOH_TIMEOUT_MS)])
+    : AbortSignal.timeout(DOH_TIMEOUT_MS);
+
   const response = await fetchFn(url, {
     method: 'GET',
     headers: { Accept: 'application/dns-json' },
-    signal: AbortSignal.timeout(DOH_TIMEOUT_MS),
+    signal,
   });
 
   if (!response.ok) {
@@ -177,7 +182,6 @@ export function parseAutoconfigXml(xml: string, domain: string): ImapServerConfi
     } else if (socketTypeRaw === 'STARTTLS') {
       tlsMode = 'starttls';
     } else if (socketTypeRaw === 'PLAIN') {
-      // Skip insecure plain entries; continue looking for SSL/STARTTLS entry
       continue;
     }
 
@@ -199,49 +203,65 @@ export function parseAutoconfigXml(xml: string, domain: string): ImapServerConfi
   return undefined;
 }
 
-async function discoverByMx(domain: string, fetchFn: typeof fetch): Promise<ImapServerConfig | undefined> {
-  try {
-    const answers = await queryDohJson(domain, 'MX', fetchFn);
-    const records = parseMxAnswers(answers);
+/**
+ * Runs Level 3 (MX) and Level 4a (RFC 6186 SRV) DoH lookups concurrently (3 outbound connections).
+ */
+async function discoverByMxAndSrvParallel(
+  domain: string,
+  fetchFn: typeof fetch,
+): Promise<{
+  hit?: DiscoverResponseData;
+  mxHosts: string[];
+}> {
+  const [mxRes, imapsRes, imapRes] = await Promise.allSettled([
+    queryDohJson(domain, 'MX', fetchFn),
+    queryDohJson(`_imaps._tcp.${domain}`, 'SRV', fetchFn),
+    queryDohJson(`_imap._tcp.${domain}`, 'SRV', fetchFn),
+  ]);
+
+  const mxHosts: string[] = [];
+  if (mxRes.status === 'fulfilled') {
+    const records = parseMxAnswers(mxRes.value);
     for (const record of records) {
+      mxHosts.push(record.exchange);
       const rule = matchMxHost(record.exchange);
       if (rule) {
-        return { host: rule.host, port: rule.port, tlsMode: rule.tlsMode };
+        return {
+          hit: { host: rule.host, port: rule.port, tlsMode: rule.tlsMode, source: 'mx' },
+          mxHosts,
+        };
       }
     }
-  } catch {
-    // Fall through to Level 4
   }
-  return undefined;
+
+  if (imapsRes.status === 'fulfilled') {
+    const imaps = parseSrvAnswers(imapsRes.value);
+    if (imaps.length > 0 && isValidHost(imaps[0].target)) {
+      return {
+        hit: { host: imaps[0].target, port: imaps[0].port, tlsMode: 'tls', source: 'srv' },
+        mxHosts,
+      };
+    }
+  }
+
+  if (imapRes.status === 'fulfilled') {
+    const imap = parseSrvAnswers(imapRes.value);
+    if (imap.length > 0 && isValidHost(imap[0].target)) {
+      return {
+        hit: { host: imap[0].target, port: imap[0].port, tlsMode: 'starttls', source: 'srv' },
+        mxHosts,
+      };
+    }
+  }
+
+  return { mxHosts };
 }
 
-async function discoverBySrv(domain: string, fetchFn: typeof fetch): Promise<ImapServerConfig | undefined> {
-  try {
-    const [imapsRes, imapRes] = await Promise.allSettled([
-      queryDohJson(`_imaps._tcp.${domain}`, 'SRV', fetchFn),
-      queryDohJson(`_imap._tcp.${domain}`, 'SRV', fetchFn),
-    ]);
-
-    if (imapsRes.status === 'fulfilled') {
-      const imaps = parseSrvAnswers(imapsRes.value);
-      if (imaps.length > 0 && isValidHost(imaps[0].target)) {
-        return { host: imaps[0].target, port: imaps[0].port, tlsMode: 'tls' };
-      }
-    }
-
-    if (imapRes.status === 'fulfilled') {
-      const imap = parseSrvAnswers(imapRes.value);
-      if (imap.length > 0 && isValidHost(imap[0].target)) {
-        return { host: imap[0].target, port: imap[0].port, tlsMode: 'starttls' };
-      }
-    }
-  } catch {
-    // Fall through to Autoconfig
-  }
-  return undefined;
-}
-
-async function discoverByAutoconfig(
+/**
+ * Runs Level 4b (Thunderbird Autoconfig & Mozilla ISPDB) in parallel (3 outbound connections)
+ * and picks the highest-priority valid configuration.
+ */
+async function discoverByAutoconfigParallel(
   email: string,
   domain: string,
   fetchFn: typeof fetch,
@@ -252,8 +272,8 @@ async function discoverByAutoconfig(
     `https://autoconfig.thunderbird.net/v1.1/${encodeURIComponent(domain)}`,
   ];
 
-  for (const url of urls) {
-    try {
+  const results = await Promise.allSettled(
+    urls.map(async (url) => {
       const response = await fetchFn(url, {
         method: 'GET',
         headers: { Accept: 'application/xml, text/xml, */*' },
@@ -261,35 +281,61 @@ async function discoverByAutoconfig(
       });
       if (!response.ok) {
         await response.body?.cancel();
-        continue;
+        return undefined;
       }
       const xml = await response.text();
-      const parsed = parseAutoconfigXml(xml, domain);
-      if (parsed) return parsed;
-    } catch {
-      // Ignore individual autoconfig failure and try next URL
+      return parseAutoconfigXml(xml, domain);
+    }),
+  );
+
+  for (const item of results) {
+    if (item.status === 'fulfilled' && item.value) {
+      return item.value;
     }
   }
-
   return undefined;
 }
 
-async function discoverByProbe(
+/**
+ * Probes up to 5 common IMAP endpoints concurrently (<6 Worker connection limit),
+ * choosing the highest-priority endpoint that returns a valid `* OK` IMAP greeting.
+ */
+async function discoverByProbeParallel(
   domain: string,
+  mxHosts: string[],
   probeFn: (config: ImapServerConfig, timeoutMs: number) => Promise<boolean>,
 ): Promise<ImapServerConfig | undefined> {
   const candidates: ImapServerConfig[] = [
     { host: `imap.${domain}`, port: 993, tlsMode: 'tls' },
     { host: `mail.${domain}`, port: 993, tlsMode: 'tls' },
-    { host: `imap.${domain}`, port: 143, tlsMode: 'starttls' },
   ];
 
-  for (const candidate of candidates) {
-    try {
-      const ok = await probeFn(candidate, PROBE_TIMEOUT_MS);
-      if (ok) return candidate;
-    } catch {
-      // Try next probe candidate
+  // If the primary MX exchange host is self-hosted (e.g. mail2.domain.com or mx.domain.com),
+  // include it as a 993 TLS probe candidate as well.
+  const firstMx = mxHosts[0];
+  if (
+    firstMx &&
+    isValidHost(firstMx) &&
+    firstMx !== `imap.${domain}` &&
+    firstMx !== `mail.${domain}`
+  ) {
+    candidates.push({ host: firstMx, port: 993, tlsMode: 'tls' });
+  }
+
+  candidates.push(
+    { host: `imap.${domain}`, port: 143, tlsMode: 'starttls' },
+    { host: `mail.${domain}`, port: 143, tlsMode: 'starttls' },
+  );
+
+  const uniqueCandidates = candidates.slice(0, 5);
+  const results = await Promise.allSettled(
+    uniqueCandidates.map((candidate) => probeFn(candidate, PROBE_TIMEOUT_MS)),
+  );
+
+  for (let i = 0; i < uniqueCandidates.length; i++) {
+    const res = results[i];
+    if (res.status === 'fulfilled' && res.value) {
+      return uniqueCandidates[i];
     }
   }
 
@@ -341,33 +387,24 @@ export async function discoverImapServer(
 
   const fetchFn = options.fetchFn ?? fetch;
 
-  // Level 3: DNS MX lookup via Cloudflare DoH
-  const mxHit = await discoverByMx(domain, fetchFn);
-  if (mxHit) {
-    const result: DiscoverResponseData = { ...mxHit, source: 'mx' };
-    if (!options.skipCache) setCachedDomain(domain, result);
-    return result;
+  // Level 3 + 4a: Parallel MX & RFC 6186 SRV lookups
+  const { hit: mxOrSrvHit, mxHosts } = await discoverByMxAndSrvParallel(domain, fetchFn);
+  if (mxOrSrvHit) {
+    if (!options.skipCache) setCachedDomain(domain, mxOrSrvHit);
+    return mxOrSrvHit;
   }
 
-  // Level 4a: RFC 6186 DNS SRV lookup
-  const srvHit = await discoverBySrv(domain, fetchFn);
-  if (srvHit) {
-    const result: DiscoverResponseData = { ...srvHit, source: 'srv' };
-    if (!options.skipCache) setCachedDomain(domain, result);
-    return result;
-  }
-
-  // Level 4b: Thunderbird Autoconfig & Mozilla ISPDB
-  const autoconfigHit = await discoverByAutoconfig(trimmedEmail, domain, fetchFn);
+  // Level 4b: Parallel Thunderbird Autoconfig & Mozilla ISPDB lookups
+  const autoconfigHit = await discoverByAutoconfigParallel(trimmedEmail, domain, fetchFn);
   if (autoconfigHit) {
     const result: DiscoverResponseData = { ...autoconfigHit, source: 'autoconfig' };
     if (!options.skipCache) setCachedDomain(domain, result);
     return result;
   }
 
-  // Level 5: Common subdomain TCP probe fallback
+  // Level 5: Parallel subdomain/MX TCP probe fallback
   if (options.probeImapFn) {
-    const probeHit = await discoverByProbe(domain, options.probeImapFn);
+    const probeHit = await discoverByProbeParallel(domain, mxHosts, options.probeImapFn);
     if (probeHit) {
       const result: DiscoverResponseData = { ...probeHit, source: 'probe' };
       if (!options.skipCache) setCachedDomain(domain, result);
@@ -377,6 +414,6 @@ export async function discoverImapServer(
 
   throw new ImapAppError(
     'DISCOVER_FAILED',
-    `无法自动识别域名 ${domain} 的 IMAP 服务器，请手动填写主机与端口`,
+    `无法自动识别域名 ${domain} 的 IMAP 服务器，请点击「配置」手动填写主机与端口`,
   );
 }

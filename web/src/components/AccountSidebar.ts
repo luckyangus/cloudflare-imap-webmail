@@ -176,6 +176,13 @@ export class AccountSidebarView {
         errBox.className = 'account-error-msg';
         errBox.textContent = acc.errorCode ? `[${acc.errorCode}] ${acc.errorMessage}` : acc.errorMessage;
         mainBtn.appendChild(errBox);
+
+        if (acc.errorDetail) {
+          const detailBox = document.createElement('p');
+          detailBox.className = 'account-error-detail';
+          detailBox.textContent = `服务端返回: ${acc.errorDetail}`;
+          mainBtn.appendChild(detailBox);
+        }
       }
 
       const actionsBar = document.createElement('div');

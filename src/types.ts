@@ -75,6 +75,10 @@ export interface MessagesResponseData {
   page: number;
   pageSize: number;
   messages: MessageSummary[];
+  host?: string;
+  port?: number;
+  tlsMode?: TlsMode;
+  discoverSource?: DiscoverSource;
 }
 
 export interface MessageDetailRequest extends ImapCredentials {
@@ -119,6 +123,7 @@ export interface AccountItem {
   status: 'idle' | 'checking' | 'ok' | 'error';
   errorCode?: ApiErrorCode | string;
   errorMessage?: string;
+  errorDetail?: string;
   totalMessages?: number;
   lastCheckedAt?: number;
 }

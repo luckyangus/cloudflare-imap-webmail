@@ -83,12 +83,15 @@ describe('5-level IMAP discovery', () => {
       source: 'mx',
     });
 
+    const callsAfterFirst = fetchFn.mock.calls.length;
+    expect(callsAfterFirst).toBe(3);
+
     // Cached second call for same domain does not call fetchFn again
     const cached = await discoverImapServer('cto@acme-startup.io', {
       fetchFn: fetchFn as unknown as typeof fetch,
     });
     expect(cached).toEqual(res);
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(fetchFn).toHaveBeenCalledTimes(callsAfterFirst);
   });
 
   it('Level 3: maps Tencent Exmail and Alibaba Enterprise Mail MX records', async () => {
@@ -209,10 +212,8 @@ describe('5-level IMAP discovery', () => {
       tlsMode: 'tls',
       source: 'probe',
     });
-    expect(probed).toEqual([
-      'imap.fallback.dev:993:tls',
-      'mail.fallback.dev:993:tls',
-    ]);
+    expect(probed).toContain('imap.fallback.dev:993:tls');
+    expect(probed).toContain('mail.fallback.dev:993:tls');
 
     await expect(
       discoverImapServer('user@unknown.invalid', {

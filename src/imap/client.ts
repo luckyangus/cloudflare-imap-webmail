@@ -23,9 +23,9 @@ import {
 import { isNeteaseDomainOrHost } from './presets';
 import { cloudflareSocketConnector, type ImapSocket, type SocketConnector } from './socket';
 
-const CONNECT_TIMEOUT_MS = 8000;
-const COMMAND_TIMEOUT_MS = 12000;
-const LOGOUT_TIMEOUT_MS = 1500;
+const CONNECT_TIMEOUT_MS = 7000;
+const COMMAND_TIMEOUT_MS = 10000;
+const LOGOUT_WRITE_TIMEOUT_MS = 500;
 const MAX_MESSAGE_BYTES = 5 * 1024 * 1024;
 const MAX_DELETE_BATCH = 500;
 
@@ -41,7 +41,6 @@ type CommandArg =
   | { type: 'string'; value: string };
 
 function encodeImapStringArg(value: string): { mode: 'quoted'; text: string } | { mode: 'literal'; bytes: Uint8Array } {
-  // Use IMAP synchronizing literal whenever string contains CR, LF, NUL, control chars, or non-ASCII
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code < 0x20 || code >= 0x7f) {
@@ -52,11 +51,73 @@ function encodeImapStringArg(value: string): { mode: 'quoted'; text: string } | 
   return { mode: 'quoted', text: `"${escaped}"` };
 }
 
+export function classifyAuthFailureMessage(taggedLine: string, untagged: ParsedImapResponse[] = []): string {
+  const combined = [taggedLine, ...untagged.map((u) => u.textLine)].join(' ').toLowerCase();
+
+  if (
+    combined.includes('unsafe login') ||
+    combined.includes('kefu@188.com') ||
+    combined.includes('mail.163.com/help')
+  ) {
+    return '被网易风控拦截（Unsafe Login），请确认已开启 IMAP 并使用 16 位授权码';
+  }
+  if (
+    combined.includes('not enabled') ||
+    combined.includes('imap is disabled') ||
+    combined.includes('service is disabled') ||
+    combined.includes('pop/imap') ||
+    combined.includes('imap disabled')
+  ) {
+    return '该邮箱尚未开启 IMAP 服务，请前往网页端邮箱设置中启用 IMAP';
+  }
+  if (
+    combined.includes('application-specific') ||
+    combined.includes('app password') ||
+    combined.includes('2-step') ||
+    combined.includes('two-factor') ||
+    combined.includes('webalert') ||
+    combined.includes('weblogin')
+  ) {
+    return '账号已开启两步验证或安全保护，请生成并使用「应用专用密码」';
+  }
+  if (
+    combined.includes('oauth') ||
+    combined.includes('xoauth2') ||
+    combined.includes('basic authentication')
+  ) {
+    return '目标邮箱已禁用基础密码登录，要求使用 OAuth2 或应用专用密码';
+  }
+  if (
+    combined.includes('locked') ||
+    combined.includes('suspended') ||
+    combined.includes('blocked') ||
+    combined.includes('too many') ||
+    combined.includes('frequency') ||
+    combined.includes('sysbusy') ||
+    combined.includes('try again later')
+  ) {
+    return '账号被临时锁定或登录频率受限，请稍后重试或登录网页版解除限制';
+  }
+  if (
+    combined.includes('authenticationfailed') ||
+    combined.includes('invalid credentials') ||
+    combined.includes('login failed') ||
+    combined.includes('password') ||
+    combined.includes('wrong') ||
+    combined.includes('auth')
+  ) {
+    return '密码或授权码不正确（QQ/163/Gmail/iCloud 等需使用授权码或应用专用密码）';
+  }
+
+  return '邮箱登录验证失败，请检查账号密码/授权码或 IMAP 开启状态';
+}
+
 class ImapConnection {
   private socket: ImapSocket;
   private streamReader: ImapStreamReader;
   private writer: WritableStreamDefaultWriter<Uint8Array>;
   private tagCounter = 0;
+  private abortedOnLargeLiteral = false;
   readonly capabilities = new Set<string>();
 
   constructor(socket: ImapSocket) {
@@ -124,6 +185,7 @@ class ImapConnection {
     commandName: string,
     args: CommandArg[] = [],
     timeoutMs = COMMAND_TIMEOUT_MS,
+    maxLiteralBytes?: number,
   ): Promise<{ tag: string; status: 'OK' | 'NO' | 'BAD'; taggedLine: string; untagged: ParsedImapResponse[] }> {
     const tag = this.nextTag();
     const parts: Array<{ kind: 'text'; text: string } | { kind: 'literal'; bytes: Uint8Array }> = [
@@ -154,9 +216,8 @@ class ImapConnection {
         await this.writeBytes(textEncoder.encode(`${pendingText}\r\n`), timeoutMs);
         pendingText = '';
 
-        // Wait for server '+' continuation prompt before transmitting literal payload
         while (true) {
-          const resp = await this.streamReader.readResponse(timeoutMs);
+          const resp = await this.streamReader.readResponse(timeoutMs, maxLiteralBytes);
           if (resp.tokens[0] === '+') {
             break;
           }
@@ -179,21 +240,38 @@ class ImapConnection {
 
     await this.writeBytes(textEncoder.encode(`${pendingText}\r\n`), timeoutMs);
 
-    while (true) {
-      const resp = await this.streamReader.readResponse(timeoutMs);
-      this.recordCapabilities(resp.tokens);
+    try {
+      while (true) {
+        const resp = await this.streamReader.readResponse(timeoutMs, maxLiteralBytes);
+        this.recordCapabilities(resp.tokens);
 
-      if (resp.tokens[0] === tag) {
-        const status = typeof resp.tokens[1] === 'string' ? resp.tokens[1].toUpperCase() : 'BAD';
-        return {
-          tag,
-          status: status === 'OK' || status === 'NO' ? status : 'BAD',
-          taggedLine: resp.textLine,
-          untagged,
-        };
+        if (resp.tokens[0] === tag) {
+          const status = typeof resp.tokens[1] === 'string' ? resp.tokens[1].toUpperCase() : 'BAD';
+          return {
+            tag,
+            status: status === 'OK' || status === 'NO' ? status : 'BAD',
+            taggedLine: resp.textLine,
+            untagged,
+          };
+        }
+
+        untagged.push(resp);
       }
+    } catch (err) {
+      if (err instanceof ImapAppError && err.code === 'MESSAGE_TOO_LARGE') {
+        this.abortedOnLargeLiteral = true;
+      }
+      throw err;
+    }
+  }
 
-      untagged.push(resp);
+  async sendLogoutFast(): Promise<void> {
+    if (this.abortedOnLargeLiteral) return;
+    const tag = this.nextTag();
+    try {
+      await this.writeBytes(textEncoder.encode(`${tag} LOGOUT\r\n`), LOGOUT_WRITE_TIMEOUT_MS);
+    } catch {
+      // Best-effort LOGOUT write
     }
   }
 
@@ -214,7 +292,7 @@ class ImapConnection {
 
 export async function probeImapGreeting(
   config: ImapServerConfig,
-  timeoutMs = 3000,
+  timeoutMs = 2000,
   connector: SocketConnector = cloudflareSocketConnector,
 ): Promise<boolean> {
   if (!isValidHost(config.host) || !isValidPort(config.port)) {
@@ -279,7 +357,14 @@ async function resolveTargetConfig(
     if (!isValidHost(host)) {
       throw new ImapAppError('INVALID_PARAMS', 'IMAP 主机格式不正确');
     }
-    const tlsMode = creds.tlsMode === 'starttls' ? 'starttls' : creds.tlsMode === 'tls' ? 'tls' : creds.port === 143 ? 'starttls' : 'tls';
+    const tlsMode =
+      creds.tlsMode === 'starttls'
+        ? 'starttls'
+        : creds.tlsMode === 'tls'
+          ? 'tls'
+          : creds.port === 143
+            ? 'starttls'
+            : 'tls';
     const port = creds.port ?? (tlsMode === 'starttls' ? 143 : 993);
     if (!isValidPort(port)) {
       throw new ImapAppError('INVALID_PARAMS', 'IMAP 端口号无效（有效范围 1~65535，且不支持 25 端口）');
@@ -387,15 +472,11 @@ async function withImapSession<T>(
     ]);
 
     if (loginRes.status !== 'OK') {
-      throw new ImapAppError(
-        'AUTH_FAILED',
-        '邮箱账号或密码/授权码错误（如 Gmail、QQ、163、iCloud 等需开启 IMAP 并使用应用专用密码/授权码）',
-        loginRes.taggedLine,
-      );
+      const reason = classifyAuthFailureMessage(loginRes.taggedLine, loginRes.untagged);
+      throw new ImapAppError('AUTH_FAILED', reason, loginRes.taggedLine);
     }
 
     if (isNeteaseDomainOrHost(creds.email, config.host)) {
-      // RFC 2971 client ID required by NetEase (163/126/yeah) before SELECT to prevent "Unsafe Login"
       await conn.execute('ID', [
         { type: 'raw', text: '("name" "CFWebmail" "version" "1.0.0" "vendor" "CFWebmail")' },
       ]);
@@ -403,17 +484,21 @@ async function withImapSession<T>(
 
     const selectRes = await conn.execute('SELECT', [{ type: 'string', value: 'INBOX' }]);
     if (selectRes.status !== 'OK') {
+      const lowerSelect = selectRes.taggedLine.toLowerCase();
+      if (lowerSelect.includes('unsafe login')) {
+        throw new ImapAppError(
+          'AUTH_FAILED',
+          '被服务器风控拦截（Unsafe Login），请检查授权码及 IMAP 权限',
+          selectRes.taggedLine,
+        );
+      }
       throw new ImapAppError('IMAP_ERROR', '无法打开收件箱 (SELECT INBOX)', selectRes.taggedLine);
     }
 
     const totalMessages = parseExistsCount(selectRes.untagged);
     return await handler({ conn, config, totalMessages });
   } finally {
-    try {
-      await conn.execute('LOGOUT', [], LOGOUT_TIMEOUT_MS);
-    } catch {
-      // Best-effort LOGOUT
-    }
+    await conn.sendLogoutFast();
     await conn.close();
   }
 }
@@ -441,14 +526,32 @@ export async function fetchImapMessages(
   const pageSize =
     Number.isInteger(pageSizeInput) && pageSizeInput >= 1 ? Math.min(pageSizeInput, 50) : 20;
 
-  return withImapSession(creds, options, async ({ conn, totalMessages }) => {
+  return withImapSession(creds, options, async ({ conn, config, totalMessages }) => {
     if (totalMessages === 0) {
-      return { total: 0, page, pageSize, messages: [] };
+      return {
+        total: 0,
+        page,
+        pageSize,
+        messages: [],
+        host: config.host,
+        port: config.port,
+        tlsMode: config.tlsMode,
+        discoverSource: config.discoverSource,
+      };
     }
 
     const end = totalMessages - (page - 1) * pageSize;
     if (end < 1) {
-      return { total: totalMessages, page, pageSize, messages: [] };
+      return {
+        total: totalMessages,
+        page,
+        pageSize,
+        messages: [],
+        host: config.host,
+        port: config.port,
+        tlsMode: config.tlsMode,
+        discoverSource: config.discoverSource,
+      };
     }
     const start = Math.max(1, end - pageSize + 1);
 
@@ -476,6 +579,10 @@ export async function fetchImapMessages(
       page,
       pageSize,
       messages,
+      host: config.host,
+      port: config.port,
+      tlsMode: config.tlsMode,
+      discoverSource: config.discoverSource,
     };
   });
 }
@@ -490,37 +597,13 @@ export async function fetchImapMessageDetail(
   }
 
   return withImapSession(creds, options, async ({ conn }) => {
-    const sizeRes = await conn.execute('UID', [
-      { type: 'raw', text: `FETCH ${uid} (RFC822.SIZE)` },
-    ]);
-
-    if (sizeRes.status !== 'OK') {
-      throw new ImapAppError('IMAP_ERROR', '查询邮件大小失败', sizeRes.taggedLine);
-    }
-
-    let declaredSize: number | undefined;
-    for (const resp of sizeRes.untagged) {
-      const parsed = parseFetchDetailResponse(resp.tokens);
-      if (parsed?.size !== undefined) {
-        declaredSize = parsed.size;
-        break;
-      }
-    }
-
-    if (declaredSize === undefined) {
-      throw new ImapAppError('IMAP_ERROR', `未找到 UID 为 ${uid} 的邮件（可能已被删除）`);
-    }
-
-    if (declaredSize > MAX_MESSAGE_BYTES) {
-      throw new ImapAppError(
-        'MESSAGE_TOO_LARGE',
-        `单封邮件大小 (${(declaredSize / (1024 * 1024)).toFixed(2)} MB) 超过 5 MB 解析上限`,
-      );
-    }
-
-    const bodyRes = await conn.execute('UID', [
-      { type: 'raw', text: `FETCH ${uid} (BODY.PEEK[])` },
-    ]);
+    // Single-RTT fetch: stream reader immediately rejects literals larger than MAX_MESSAGE_BYTES
+    const bodyRes = await conn.execute(
+      'UID',
+      [{ type: 'raw', text: `FETCH ${uid} (BODY.PEEK[])` }],
+      COMMAND_TIMEOUT_MS,
+      MAX_MESSAGE_BYTES,
+    );
 
     if (bodyRes.status !== 'OK') {
       throw new ImapAppError('IMAP_ERROR', '拉取邮件正文失败', bodyRes.taggedLine);
@@ -536,7 +619,7 @@ export async function fetchImapMessageDetail(
     }
 
     if (!rawBytes) {
-      throw new ImapAppError('IMAP_ERROR', `未能读取 UID ${uid} 的邮件内容`);
+      throw new ImapAppError('IMAP_ERROR', `未找到 UID 为 ${uid} 的邮件或邮件内容为空`);
     }
 
     if (rawBytes.byteLength > MAX_MESSAGE_BYTES) {

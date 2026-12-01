@@ -11,7 +11,7 @@ export interface AppSettings {
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
-  concurrency: 3,
+  concurrency: 4,
   theme: 'auto',
 };
 

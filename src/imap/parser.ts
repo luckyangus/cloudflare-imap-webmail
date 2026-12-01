@@ -220,9 +220,16 @@ export class ImapStreamReader {
     }
   }
 
-  private async readExactBytes(count: number, deadlineMs: number): Promise<Uint8Array> {
-    if (count > MAX_LITERAL_BYTES) {
-      throw new ImapAppError('MESSAGE_TOO_LARGE', `邮件或数据块超出最大读取限制 (${count} 字节)`);
+  private async readExactBytes(
+    count: number,
+    deadlineMs: number,
+    maxLiteralBytes: number,
+  ): Promise<Uint8Array> {
+    if (count > maxLiteralBytes) {
+      throw new ImapAppError(
+        'MESSAGE_TOO_LARGE',
+        `邮件正文大小 (${(count / (1024 * 1024)).toFixed(2)} MB) 超过 ${(maxLiteralBytes / (1024 * 1024)).toFixed(0)} MB 解析上限`,
+      );
     }
 
     while (this.totalBytes < count) {
@@ -235,7 +242,7 @@ export class ImapStreamReader {
     return this.consumeBytes(count);
   }
 
-  async readResponse(timeoutMs: number): Promise<ParsedImapResponse> {
+  async readResponse(timeoutMs: number, maxLiteralBytes = MAX_LITERAL_BYTES): Promise<ParsedImapResponse> {
     const deadlineMs = Date.now() + timeoutMs;
     const segments: ImapSegment[] = [];
 
@@ -255,7 +262,11 @@ export class ImapStreamReader {
         });
       }
 
-      const literalBytes = await this.readExactBytes(literalMatch.literalSize, deadlineMs);
+      const literalBytes = await this.readExactBytes(
+        literalMatch.literalSize,
+        deadlineMs,
+        maxLiteralBytes,
+      );
       segments.push({ type: 'literal', bytes: literalBytes });
     }
 
