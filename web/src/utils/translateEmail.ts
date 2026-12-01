@@ -122,7 +122,9 @@ export async function translateEmailContent(
         slot.node.nodeValue = `${slot.leading}${tr}${slot.trailing}`;
       }
     }
-    nextHtml = parsedDoc.body.innerHTML;
+    // Keep the document head and body attributes: email templates commonly put
+    // their layout styles in <head> and their background on <body>.
+    nextHtml = parsedDoc.documentElement.outerHTML;
   }
 
   return {

@@ -21,6 +21,7 @@ import {
 } from './utils/api';
 import { applyPresetDiscoveryLocally, runBatchVerification } from './utils/concurrency';
 import { mergeImportedAccounts } from './utils/importParser';
+import { compareMailboxSnapshots } from './utils/mailboxRefresh';
 import {
   clearAllStoredData,
   formatAccountsForExport,
@@ -106,6 +107,7 @@ const state: AppState = {
 const detailCache = new Map<string, MessageDetailResponseData>();
 const translationCache = new Map<string, TranslatedEmailContent>();
 const mailboxCache = new Map<string, { total: number; page: number; messages: MessageSummary[] }>();
+const latestMailboxState = new Map<string, { topUid: number | undefined; total: number }>();
 
 let batchAbortController: AbortController | null = null;
 let mailboxAbortController: AbortController | null = null;
@@ -292,6 +294,9 @@ const listView = new MessageListPaneView(document.getElementById('pane-messages'
   onBatchDelete: () => {
     void handleBatchDelete();
   },
+  onDeleteMessage: (uid) => {
+    void handleBatchDelete([uid]);
+  },
   onPageChange: (nextPage) => {
     void loadMailboxPage(nextPage);
   },
@@ -305,7 +310,12 @@ const listView = new MessageListPaneView(document.getElementById('pane-messages'
   },
   onAutoRefreshChange: (enabled) => {
     state.autoRefresh = enabled;
+    if (!enabled) {
+      silentRefreshAbortController?.abort();
+      silentRefreshInFlight = false;
+    }
     syncAutoRefreshTimer();
+    if (enabled) requestSilentRefresh();
     renderMessageList();
     toast.show(enabled ? '已开启新邮件自动刷新 (每 15 秒)' : '已暂停自动刷新', 'info');
   },
@@ -624,6 +634,7 @@ async function runVerifyForList(targets: AccountItem[]): Promise<void> {
     batchAbortController = null;
     progressWrapEl.hidden = true;
     renderSidebar();
+    syncAutoRefreshTimer();
   }
 }
 
@@ -644,8 +655,6 @@ function syncAutoRefreshTimer(): void {
   if (
     !state.autoRefresh ||
     !account ||
-    account.status !== 'ok' ||
-    state.page !== 1 ||
     document.visibilityState !== 'visible'
   ) {
     return;
@@ -655,9 +664,7 @@ function syncAutoRefreshTimer(): void {
     if (
       state.autoRefresh &&
       !state.messagesLoading &&
-      !state.isBatchVerifying &&
       !silentRefreshInFlight &&
-      state.page === 1 &&
       document.visibilityState === 'visible'
     ) {
       void loadMailboxPage(1, true, { silent: true });
@@ -674,7 +681,7 @@ async function loadMailboxPage(
   if (!account) return;
 
   const silent = Boolean(opts.silent);
-  if (silent && (state.messagesLoading || silentRefreshInFlight || state.page !== 1)) {
+  if (silent && (state.messagesLoading || silentRefreshInFlight)) {
     return;
   }
 
@@ -716,8 +723,8 @@ async function loadMailboxPage(
   }
   const signal = controller.signal;
 
-  const prevTotal = state.totalMessages;
-  const prevTopUid = state.messages[0]?.uid;
+  const previousLatest = latestMailboxState.get(account.id);
+  const pageAtStart = state.page;
 
   try {
     const res = await apiFetchMessages(
@@ -735,6 +742,29 @@ async function loadMailboxPage(
 
     if (signal.aborted || state.selectedAccountId !== account.id) return;
 
+    if (silent && state.page !== pageAtStart) return;
+    const isOtherPage = silent && state.page !== 1;
+    const oldMessages = state.messages;
+    const oldTotal = state.totalMessages;
+    if (page === 1) {
+      const newTopUid = res.messages[0]?.uid;
+      const currentLatest = { topUid: newTopUid, total: res.total };
+      const comparison = compareMailboxSnapshots(previousLatest, currentLatest);
+      latestMailboxState.set(account.id, currentLatest);
+      if (silent && comparison.changed) {
+        for (const key of mailboxCache.keys()) {
+          if (key.startsWith(`${account.id}:`)) mailboxCache.delete(key);
+        }
+      }
+      if (silent && comparison.newCount) {
+        toast.show(`收到 ${comparison.newCount} 封新邮件：${res.messages[0]?.subject || '(无主题)'}${isOtherPage ? '（返回第一页查看）' : ''}`, 'success');
+      }
+    }
+    if (isOtherPage) {
+      // Keep the user's current page and selection stable while checking the newest page.
+      setBoundedCache(mailboxCache, cacheKey, { total: res.total, page: res.page, messages: res.messages }, MAX_MAILBOX_CACHE);
+      return;
+    }
     state.messages = res.messages;
     state.totalMessages = res.total;
     state.page = res.page;
@@ -772,18 +802,9 @@ async function loadMailboxPage(
       lastCheckedAt: Date.now(),
     }));
 
-    if (silent) {
-      const newTopUid = res.messages[0]?.uid;
-      const hasNewMail =
-        (newTopUid !== undefined && prevTopUid !== undefined && newTopUid > prevTopUid) ||
-        res.total > prevTotal;
-      if (hasNewMail) {
-        const diff = Math.max(1, res.total - prevTotal);
-        toast.show(
-          `收到 ${diff} 封新邮件：${res.messages[0]?.subject || '(无主题)'}`,
-          'success',
-        );
-      }
+    // A no-op refresh should not replace focused rows or dismiss an open menu.
+    if (silent && oldTotal === res.total && JSON.stringify(oldMessages) === JSON.stringify(res.messages)) {
+      return;
     }
 
     renderSidebar();
@@ -952,20 +973,22 @@ async function handleToggleTranslate(): Promise<void> {
   }
 }
 
-async function handleBatchDelete(): Promise<void> {
+async function handleBatchDelete(targetUids?: number[]): Promise<void> {
   const account = getSelectedAccount();
-  const uids = Array.from(state.selectedUids);
+  const uids = targetUids ?? Array.from(state.selectedUids);
   if (!account || uids.length === 0) return;
 
   const confirmed = await confirmDialog.ask({
     title: '永久删除确认',
-    message: `确认从 ${account.email} 的收件箱永久删除已选中的 ${uids.length} 封邮件吗？此操作将执行 IMAP +FLAGS (\\Deleted) 与 EXPUNGE，删除后无法恢复。`,
+    message: `确认从 ${account.email} 的收件箱永久删除这 ${uids.length} 封邮件吗？此操作将执行 IMAP +FLAGS (\\Deleted) 与 EXPUNGE，删除后无法恢复。`,
     confirmLabel: `永久删除 ${uids.length} 封`,
     cancelLabel: '取消',
   });
 
-  if (!confirmed) return;
+  if (!confirmed || state.selectedAccountId !== account.id) return;
 
+  silentRefreshAbortController?.abort();
+  silentRefreshInFlight = false;
   state.messagesLoading = true;
   renderMessageList();
 
@@ -980,6 +1003,8 @@ async function handleBatchDelete(): Promise<void> {
     });
 
     invalidateAccountCaches(account.id);
+    latestMailboxState.delete(account.id);
+    if (state.selectedAccountId !== account.id) return;
 
     if (state.activeMessageUid !== null && res.uids.includes(state.activeMessageUid)) {
       state.activeMessageUid = null;
@@ -995,6 +1020,7 @@ async function handleBatchDelete(): Promise<void> {
     toast.show(`已永久删除 ${res.deletedCount} 封邮件`, 'success');
     await loadMailboxPage(targetPage, true);
   } catch (err) {
+    if (state.selectedAccountId !== account.id) return;
     state.messagesLoading = false;
     state.messagesError =
       err instanceof ApiClientError ? `[${err.code}] ${err.message}` : '批量删除邮件失败';
@@ -1082,6 +1108,7 @@ clearLocalBtn.addEventListener('click', async () => {
   detailCache.clear();
   translationCache.clear();
   mailboxCache.clear();
+  latestMailboxState.clear();
   clearAllStoredData();
   state.accounts = [];
   state.selectedAccountId = null;
@@ -1119,18 +1146,18 @@ for (const rail of document.querySelectorAll<HTMLElement>('[data-expand-pane]'))
   });
 }
 
-document.addEventListener('visibilitychange', () => {
-  syncAutoRefreshTimer();
-  const account = getSelectedAccount();
-  if (
-    document.visibilityState === 'visible' &&
-    state.autoRefresh &&
-    account?.status === 'ok' &&
-    state.page === 1
-  ) {
+function requestSilentRefresh(): void {
+  if (document.visibilityState === 'visible' && state.autoRefresh && getSelectedAccount()) {
     void loadMailboxPage(1, true, { silent: true });
   }
+}
+
+document.addEventListener('visibilitychange', () => {
+  syncAutoRefreshTimer();
+  requestSilentRefresh();
 });
+window.addEventListener('online', requestSilentRefresh);
+window.addEventListener('focus', requestSilentRefresh);
 
 installDialogLightDismissFallback();
 applyTheme(state.theme);

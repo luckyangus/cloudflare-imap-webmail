@@ -7,6 +7,7 @@ export interface MessageListHandlers {
   onToggleMessageSelection: (uid: number, checked: boolean) => void;
   onOpenMessage: (uid: number) => void;
   onBatchDelete: () => void;
+  onDeleteMessage: (uid: number) => void;
   onPageChange: (nextPage: number) => void;
   onUnreadOnlyChange: (unreadOnly: boolean) => void;
   onSearchChange: (query: string) => void;
@@ -61,9 +62,36 @@ export class MessageListPaneView {
   private nextBtn: HTMLButtonElement;
   private pageInfoEl: HTMLElement;
   private handlers: MessageListHandlers;
+  private contextMenu: HTMLElement;
+  private contextTrigger: HTMLElement | null = null;
 
   constructor(root: HTMLElement, handlers: MessageListHandlers) {
     this.handlers = handlers;
+    this.contextMenu = document.createElement('div');
+    this.contextMenu.className = 'message-context-menu';
+    this.contextMenu.setAttribute('role', 'menu');
+    this.contextMenu.setAttribute('aria-label', '邮件操作');
+    this.contextMenu.hidden = true;
+    root.appendChild(this.contextMenu);
+    document.addEventListener('pointerdown', (event) => {
+      if (!this.contextMenu.contains(event.target as Node)) this.closeContextMenu();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !this.contextMenu.hidden) {
+        event.preventDefault();
+        this.closeContextMenu(true);
+      }
+    });
+    this.contextMenu.addEventListener('keydown', (event) => {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      const buttons = Array.from(this.contextMenu.querySelectorAll<HTMLButtonElement>('button'));
+      const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      const offset = event.key === 'ArrowDown' ? 1 : -1;
+      buttons[(current + offset + buttons.length) % buttons.length]?.focus();
+      event.preventDefault();
+    });
+    window.addEventListener('resize', () => this.closeContextMenu());
+    root.addEventListener('scroll', () => this.closeContextMenu(), true);
     this.accountTitleEl = root.querySelector<HTMLElement>('#mailbox-account-title')!;
     this.accountServerEl = root.querySelector<HTMLElement>('#mailbox-server-subtitle')!;
     this.refreshBtn = root.querySelector<HTMLButtonElement>('#mailbox-refresh-btn')!;
@@ -115,7 +143,44 @@ export class MessageListPaneView {
     });
   }
 
+  private closeContextMenu(restoreFocus = false): void {
+    this.contextMenu.hidden = true;
+    if (restoreFocus) this.contextTrigger?.focus();
+    this.contextTrigger = null;
+  }
+
+  private openContextMenu(event: MouseEvent, uid: number, selected: boolean, trigger: HTMLElement): void {
+    event.preventDefault();
+    this.contextTrigger = trigger;
+    const addAction = (label: string, action: () => void, danger = false) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('role', 'menuitem');
+      button.textContent = label;
+      if (danger) button.classList.add('is-danger');
+      button.addEventListener('click', () => {
+        this.closeContextMenu();
+        action();
+      });
+      this.contextMenu.appendChild(button);
+    };
+    this.contextMenu.replaceChildren();
+    addAction('打开邮件', () => this.handlers.onOpenMessage(uid));
+    addAction(selected ? '取消选择' : '选择邮件', () => this.handlers.onToggleMessageSelection(uid, !selected));
+    addAction('永久删除此邮件', () => this.handlers.onDeleteMessage(uid), true);
+    this.contextMenu.hidden = false;
+    // Keyboard-triggered context menus can have no pointer coordinates.
+    const rect = trigger.getBoundingClientRect();
+    const x = event.clientX || rect.left;
+    const y = event.clientY || rect.bottom;
+    const menuRect = this.contextMenu.getBoundingClientRect();
+    this.contextMenu.style.left = `${Math.max(0, Math.min(x, window.innerWidth - menuRect.width))}px`;
+    this.contextMenu.style.top = `${Math.max(0, Math.min(y, window.innerHeight - menuRect.height))}px`;
+    this.contextMenu.querySelector<HTMLButtonElement>('button')?.focus();
+  }
+
   render(state: MessageListState): void {
+    this.closeContextMenu();
     this.unreadOnlyCheckbox.checked = state.unreadOnly;
     this.autoRefreshCheckbox.checked = state.autoRefresh;
     if (this.searchInput.value !== state.searchQuery) {
@@ -222,6 +287,9 @@ export class MessageListPaneView {
     const items = displayedMessages.map((msg) => {
       const li = document.createElement('li');
       li.className = 'message-row';
+      li.addEventListener('contextmenu', (event) => {
+        this.openContextMenu(event, msg.uid, state.selectedUids.has(msg.uid), contentBtn);
+      });
       if (!msg.seen) li.classList.add('is-unread');
       if (msg.uid === state.activeMessageUid) li.classList.add('is-active');
 
@@ -263,7 +331,7 @@ export class MessageListPaneView {
       dateEl.className = 'message-date';
       dateEl.textContent = formatMailDate(msg.date);
 
-      line1.append(readIndicator, readSr, fromEl, dateEl);
+      for (const element of [readIndicator, readSr, fromEl, dateEl]) line1.appendChild(element);
 
       const line2 = document.createElement('div');
       line2.className = 'message-row-bottom';
@@ -276,10 +344,13 @@ export class MessageListPaneView {
       sizeEl.className = 'message-size';
       sizeEl.textContent = formatBytes(msg.size);
 
-      line2.append(subjectEl, sizeEl);
-      contentBtn.append(line1, line2);
+      line2.appendChild(subjectEl);
+      line2.appendChild(sizeEl);
+      contentBtn.appendChild(line1);
+      contentBtn.appendChild(line2);
 
-      li.append(checkboxWrap, contentBtn);
+      li.appendChild(checkboxWrap);
+      li.appendChild(contentBtn);
       return li;
     });
 

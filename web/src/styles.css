@@ -1066,6 +1066,34 @@ progress {
   padding: 0;
 }
 
+.message-context-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 10rem;
+  padding: 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  background: var(--bg-surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.2);
+}
+
+.message-context-menu[hidden] { display: none; }
+.message-context-menu button {
+  display: block;
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 0;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.message-context-menu button:hover,
+.message-context-menu button:focus-visible { background: var(--bg-hover); }
+.message-context-menu button.is-danger { color: #d64545; }
+
 .message-row {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
