@@ -1,5 +1,5 @@
 import type { MessageDetailResponseData } from '../../../src/types';
-import { apiTranslate } from './api';
+import { translateInBrowserOrServer } from './browserTranslate';
 
 export interface TranslatedEmailContent {
   subject: string;
@@ -98,8 +98,7 @@ export async function translateEmailContent(
     };
   }
 
-  const res = await apiTranslate(uniqueSegments, 'zh-CN', signal);
-  const translated = res.translations;
+  const translated = await translateInBrowserOrServer(uniqueSegments, signal);
 
   const nextSubject =
     subjectIdx !== null && translated[subjectIdx] ? translated[subjectIdx] : detail.subject;

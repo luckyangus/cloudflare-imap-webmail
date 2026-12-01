@@ -68,6 +68,9 @@ async function callGtxRaw(
 
   if (!response.ok) {
     await response.body?.cancel();
+    if (response.status === 429) {
+      throw new ImapAppError('IMAP_ERROR', '免费翻译接口暂时限流，请稍后重试，或使用支持本地翻译的桌面版 Chrome / Edge');
+    }
     throw new ImapAppError('IMAP_ERROR', `翻译服务请求失败 (HTTP ${response.status})`);
   }
 
