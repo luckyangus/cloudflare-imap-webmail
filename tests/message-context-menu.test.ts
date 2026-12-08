@@ -16,14 +16,15 @@ describe('message list context menu', () => {
     const handlers = {
       onRefresh: vi.fn(), onToggleSelectAll: vi.fn(), onToggleMessageSelection: vi.fn(),
       onOpenMessage: vi.fn(), onBatchDelete: vi.fn(), onDeleteMessage: vi.fn(),
-      onPageChange: vi.fn(), onUnreadOnlyChange: vi.fn(), onSearchChange: vi.fn(), onAutoRefreshChange: vi.fn(),
+      onPageChange: vi.fn(), onUnreadOnlyChange: vi.fn(), onSearchChange: vi.fn(), onAutoRefreshChange: vi.fn(), onFolderChange: vi.fn(),
     };
     const view = new MessageListPaneView(document.querySelector('#pane')!, handlers);
     view.render({ account: { email: 'test@example.com' }, messages: [
       { uid: 10, subject: 'First', from: 'a', date: '', size: 1, seen: true },
       { uid: 20, subject: 'Second', from: 'b', date: '', size: 1, seen: true },
     ], total: 2, page: 1, pageSize: 20, loading: false, errorMessage: null,
-    selectedUids: new Set([10]), activeMessageUid: null, unreadOnly: false, searchQuery: '', autoRefresh: true } as MessageListState);
+    selectedUids: new Set([10]), activeMessageUid: null, unreadOnly: false, searchQuery: '', autoRefresh: true,
+    mailbox: 'INBOX', mailboxes: [] } as unknown as MessageListState);
     const rows = document.querySelectorAll('.message-row');
     rows[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 30 }));
     const menu = document.querySelector<HTMLElement>('[role="menu"]')!;

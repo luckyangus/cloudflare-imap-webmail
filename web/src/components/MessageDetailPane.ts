@@ -1,4 +1,4 @@
-import type { MessageDetailResponseData } from '../../../src/types';
+import type { AttachmentMeta, MessageDetailResponseData } from '../../../src/types';
 import type { TranslatedEmailContent } from '../utils/translateEmail';
 import { buildSandboxedEmailSrcdoc, formatBytes, formatMailDate } from './formatters';
 
@@ -36,14 +36,17 @@ export class MessageDetailPaneView {
   private activeIframe: HTMLIFrameElement | null = null;
   private activeSrcdoc = '';
   private onViewModeChange: (mode: BodyViewMode) => void;
+  private onDownloadAttachment: (meta: AttachmentMeta, button: HTMLButtonElement) => void;
 
   constructor(
     root: HTMLElement,
     onViewModeChange: (mode: BodyViewMode) => void,
     onCopySubject: (subject: string) => void,
     onToggleTranslate: () => void,
+    onDownloadAttachment: (meta: AttachmentMeta, button: HTMLButtonElement) => void,
   ) {
     this.onViewModeChange = onViewModeChange;
+    this.onDownloadAttachment = onDownloadAttachment;
     this.emptyEl = root.querySelector<HTMLElement>('#detail-empty-state')!;
     this.skeletonEl = root.querySelector<HTMLElement>('#detail-skeleton')!;
     this.contentEl = root.querySelector<HTMLElement>('#detail-content-wrap')!;
@@ -161,8 +164,13 @@ export class MessageDetailPaneView {
       this.attachmentsRowEl.hidden = false;
       const chips = d.attachments.map((att) => {
         const li = document.createElement('li');
-        li.className = 'attachment-chip';
-        li.textContent = `📎 ${att.filename} (${att.mimeType}, ${formatBytes(att.size)})`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'attachment-download-btn';
+        btn.textContent = `📎 ${att.filename} (${att.mimeType}, ${formatBytes(att.size)})`;
+        btn.title = '点击下载附件';
+        btn.addEventListener('click', () => this.onDownloadAttachment(att, btn));
+        li.appendChild(btn);
         return li;
       });
       this.attachmentsListEl.replaceChildren(...chips);

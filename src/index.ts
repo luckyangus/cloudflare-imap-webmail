@@ -1,7 +1,9 @@
 import {
   deleteImapMessages,
+  fetchImapAttachment,
   fetchImapMessageDetail,
   fetchImapMessages,
+  listImapMailboxes,
   probeImapGreeting,
   verifyImapAccount,
   type ImapClientOptions,
@@ -13,8 +15,10 @@ import { translateSegments } from './translate/google';
 import type {
   ApiError,
   ApiResponse,
+  AttachmentRequest,
   DeleteMessagesRequest,
   DiscoverRequest,
+  MailboxesRequest,
   MessageDetailRequest,
   MessagesRequest,
   TlsMode,
@@ -111,6 +115,32 @@ function normalizeCredentials(body: Record<string, unknown>) {
   return { email, password, host, port, tlsMode };
 }
 
+function normalizeMailbox(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > 512) {
+    throw new ImapAppError('INVALID_PARAMS', '邮件夹名称过长');
+  }
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new ImapAppError('INVALID_PARAMS', '邮件夹名称包含非法字符');
+  }
+  return trimmed;
+}
+
+function normalizeSearch(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > 200) {
+    throw new ImapAppError('INVALID_PARAMS', '搜索关键词过长（最多 200 字符）');
+  }
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new ImapAppError('INVALID_PARAMS', '搜索关键词包含非法字符');
+  }
+  return trimmed;
+}
+
 export async function handleWorkerRequest(
   request: Request,
   env: Env,
@@ -179,7 +209,12 @@ export async function handleWorkerRequest(
         if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 50) {
           throw new ImapAppError('INVALID_PARAMS', 'pageSize 必须是 1~50 的整数');
         }
-        const data = await fetchImapMessages(creds, page, pageSize, options);
+        const data = await fetchImapMessages(
+          { ...creds, mailbox: normalizeMailbox(body.mailbox), search: normalizeSearch(body.search) },
+          page,
+          pageSize,
+          options,
+        );
         return jsonResponse(200, { ok: true, data });
       }
 
@@ -190,7 +225,45 @@ export async function handleWorkerRequest(
         if (!Number.isInteger(uid) || uid <= 0) {
           throw new ImapAppError('INVALID_PARAMS', 'uid 必须是正整数');
         }
-        const data = await fetchImapMessageDetail(creds, uid, options);
+        const size = Number(body.size);
+        const data = await fetchImapMessageDetail(
+          {
+            ...creds,
+            mailbox: normalizeMailbox(body.mailbox),
+            size: Number.isFinite(size) && size > 0 ? size : undefined,
+          },
+          uid,
+          options,
+        );
+        return jsonResponse(200, { ok: true, data });
+      }
+
+      case '/api/imap/mailboxes': {
+        const body = await parseJsonBody<MailboxesRequest & Record<string, unknown>>(request);
+        const creds = normalizeCredentials(body);
+        const data = await listImapMailboxes(creds, options);
+        return jsonResponse(200, { ok: true, data });
+      }
+
+      case '/api/imap/attachment': {
+        const body = await parseJsonBody<AttachmentRequest & Record<string, unknown>>(request);
+        const creds = normalizeCredentials(body);
+        const uid = Number(body.uid);
+        if (!Number.isInteger(uid) || uid <= 0) {
+          throw new ImapAppError('INVALID_PARAMS', 'uid 必须是正整数');
+        }
+        const data = await fetchImapAttachment(
+          {
+            ...creds,
+            mailbox: normalizeMailbox(body.mailbox),
+            part: typeof body.part === 'string' ? body.part : '',
+            index: body.index === undefined ? undefined : Number(body.index),
+            filename: typeof body.filename === 'string' ? body.filename : undefined,
+            mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+          },
+          uid,
+          options,
+        );
         return jsonResponse(200, { ok: true, data });
       }
 
@@ -201,7 +274,11 @@ export async function handleWorkerRequest(
           throw new ImapAppError('INVALID_PARAMS', 'uids 必须是非空整数数组');
         }
         const uids = body.uids.map((item) => Number(item));
-        const data = await deleteImapMessages(creds, uids, options);
+        const data = await deleteImapMessages(
+          { ...creds, mailbox: normalizeMailbox(body.mailbox) },
+          uids,
+          options,
+        );
         return jsonResponse(200, { ok: true, data });
       }
 

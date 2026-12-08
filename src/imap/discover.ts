@@ -51,10 +51,13 @@ export interface DiscoverOptions extends DiscoverDependencies {
 
 const DOH_ENDPOINT = 'https://cloudflare-dns.com/dns-query';
 const DOH_TIMEOUT_MS = 2500;
-const AUTOCONFIG_TIMEOUT_MS = 1800;
-const PROBE_TIMEOUT_MS = 2500;
+const AUTOCONFIG_TIMEOUT_MS = 1500;
+const PROBE_TIMEOUT_MS = 2000;
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const FAILURE_TTL_MS = 90 * 1000;
 const MAX_CACHE_ENTRIES = 500;
+const PROBE_BATCH_SIZE = 6;
+const MAX_PROBE_CANDIDATES = 8;
 
 const SECOND_LEVEL_CCTLDS = new Set([
   'co.uk', 'org.uk', 'ac.uk',
@@ -97,9 +100,30 @@ interface CacheEntry {
 }
 
 const domainDiscoverCache = new Map<string, CacheEntry>();
+/** Short-lived negative cache so a broken domain does not re-run the full 5-level discovery. */
+const domainFailureCache = new Map<string, number>();
 
 export function clearDiscoverCache(): void {
   domainDiscoverCache.clear();
+  domainFailureCache.clear();
+}
+
+function getCachedFailure(domain: string): boolean {
+  const expiresAt = domainFailureCache.get(domain);
+  if (expiresAt === undefined) return false;
+  if (Date.now() > expiresAt) {
+    domainFailureCache.delete(domain);
+    return false;
+  }
+  return true;
+}
+
+function setCachedFailure(domain: string): void {
+  if (domainFailureCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = domainFailureCache.keys().next().value;
+    if (oldestKey !== undefined) domainFailureCache.delete(oldestKey);
+  }
+  domainFailureCache.set(domain, Date.now() + FAILURE_TTL_MS);
 }
 
 function getCachedDomain(domain: string): DiscoverResponseData | undefined {
@@ -623,21 +647,75 @@ type HostDnsState = 'ok' | 'nxdomain' | 'unknown';
 interface ResolvedHostDns {
   state: HostDnsState;
   cname?: string;
+  ips: string[];
+}
+
+/**
+ * Shared-hosting front-ends that only publish a certificate for the provider's own wildcard
+ * domain. Every customer hostname (mail.<customer-domain>) resolves to the same server but
+ * fails TLS hostname verification, which Cloudflare Workers cannot skip.
+ *
+ * These aliases are only used when DNS proves they point at the exact same server as the
+ * customer's own mail host, so a customer on a different backend shard is never misrouted.
+ */
+const CERT_ALIAS_HOSTS = ['mail.cyberhome.ne.jp'];
+
+const CERT_ALIAS_TTL_MS = 10 * 60 * 1000;
+const certAliasDnsCache = new Map<string, { value: ResolvedHostDns; expiresAt: number }>();
+
+export function clearCertAliasCache(): void {
+  certAliasDnsCache.clear();
 }
 
 async function resolveHostDnsState(host: string, fetchFn: typeof fetch): Promise<ResolvedHostDns> {
   try {
     const { status, answers } = await queryDohJsonRaw(host, 'A', fetchFn);
     if (status === 0 && answers.length > 0) {
-      return { state: 'ok', cname: parseCnameTarget(answers) };
+      const ips = answers
+        .filter((ans) => ans.type === 1 && typeof ans.data === 'string')
+        .map((ans) => (ans.data as string).trim());
+      return { state: 'ok', cname: parseCnameTarget(answers), ips };
     }
     if (status === 3 || status === 0) {
-      return { state: 'nxdomain' };
+      return { state: 'nxdomain', ips: [] };
     }
-    return { state: 'unknown' };
+    return { state: 'unknown', ips: [] };
   } catch {
-    return { state: 'unknown' };
+    return { state: 'unknown', ips: [] };
   }
+}
+
+async function resolveCertAliasDns(alias: string, fetchFn: typeof fetch): Promise<ResolvedHostDns> {
+  const cached = certAliasDnsCache.get(alias);
+  if (cached && Date.now() <= cached.expiresAt) {
+    return cached.value;
+  }
+  const value = await resolveHostDnsState(alias, fetchFn);
+  certAliasDnsCache.set(alias, { value, expiresAt: Date.now() + CERT_ALIAS_TTL_MS });
+  return value;
+}
+
+/**
+ * Returns a certificate-valid alias for `host` when one of CERT_ALIAS_HOSTS resolves to the
+ * same server (same IPv4 set, or same final CNAME target).
+ */
+export async function findCertAliasHost(
+  host: string,
+  dns: ResolvedHostDns,
+  fetchFn: typeof fetch,
+): Promise<string | undefined> {
+  if (dns.state !== 'ok') return undefined;
+  for (const alias of CERT_ALIAS_HOSTS) {
+    if (alias === host.toLowerCase()) continue;
+    const aliasDns = await resolveCertAliasDns(alias, fetchFn);
+    if (aliasDns.state !== 'ok') continue;
+    if (dns.ips.length > 0 && aliasDns.ips.length > 0) {
+      if (dns.ips.some((ip) => aliasDns.ips.includes(ip))) return alias;
+      continue;
+    }
+    if (dns.cname && aliasDns.cname && dns.cname === aliasDns.cname) return alias;
+  }
+  return undefined;
 }
 
 /**
@@ -670,6 +748,22 @@ async function discoverByProbeParallel(
       deferred.push(cfg);
     }
   };
+
+  // 0. TLS certificate aliases: shared clusters often sign only their own wildcard domain,
+  //    so the customer hostname (mail.<domain>) can never pass hostname verification inside
+  //    Workers. Accepted only when DNS proves the alias serves the exact same server.
+  const aliasHosts = await Promise.all(
+    [`mail.${domain}`, `imap.${domain}`].map(async (h) => {
+      const info = dnsMap.get(h);
+      if (!info) return undefined;
+      return await findCertAliasHost(h, info, fetchFn);
+    }),
+  );
+  for (const aliasHost of aliasHosts) {
+    if (aliasHost) {
+      addCandidate({ host: aliasHost, port: 993, tlsMode: 'tls' }, true);
+    }
+  }
 
   // 1. CNAME targets first (shared hosting providers often serve valid TLS certs on CNAME target)
   for (const h of hostnames) {
@@ -729,10 +823,9 @@ async function discoverByProbeParallel(
     addCandidate({ host: mxHosts[0], port: 143, tlsMode: 'starttls' }, false);
   }
 
-  const candidates = [...prioritized, ...deferred];
-  const BATCH_SIZE = 4;
-  for (let start = 0; start < candidates.length; start += BATCH_SIZE) {
-    const batch = candidates.slice(start, start + BATCH_SIZE);
+  const candidates = [...prioritized, ...deferred].slice(0, MAX_PROBE_CANDIDATES);
+  for (let start = 0; start < candidates.length; start += PROBE_BATCH_SIZE) {
+    const batch = candidates.slice(start, start + PROBE_BATCH_SIZE);
     const results = await Promise.allSettled(
       batch.map((candidate) => probeFn(candidate, PROBE_TIMEOUT_MS)),
     );
@@ -770,13 +863,25 @@ async function discoverSingleDomain(
     return mxOrSrvHit;
   }
 
-  // Level 4b: Parallel Autoconfig / ISPDB / Microsoft Autodiscover + DNS TXT (SPF & hints)
-  const { autoconfigHit, txtRecords } = await discoverByAutoconfigAndTxtParallel(email, domain, fetchFn);
-  if (autoconfigHit) {
-    return { ...autoconfigHit, source: 'autoconfig' };
+  // Level 4b (autoconfig/ISPDB/autodiscover + TXT) and Level 5 (endpoint probe) run
+  // concurrently: autoconfig is authoritative but slow, and a verified mail host usually
+  // answers first on shared hosting.
+  const [autoResult, probeHit] = await Promise.all([
+    discoverByAutoconfigAndTxtParallel(email, domain, fetchFn),
+    probeImapFn
+      ? discoverByProbeParallel(domain, mxHosts, fetchFn, probeImapFn)
+      : Promise.resolve(undefined),
+  ]);
+
+  if (autoResult.autoconfigHit) {
+    return { ...autoResult.autoconfigHit, source: 'autoconfig' };
   }
 
-  const spfData = parseSpfRecords(txtRecords, domain);
+  const spfData = parseSpfRecords(autoResult.txtRecords, domain);
+
+  if (probeHit) {
+    return { ...probeHit, source: 'probe' };
+  }
 
   // Level 4c: If MX on the domain itself is absent, inspect SPF-referenced domains (e.g. redirect=/a:/mx:)
   // before spending seconds waiting on closed TCP ports.
@@ -784,14 +889,6 @@ async function discoverSingleDomain(
     const spfRefHit = await discoverBySpfReferencedDomains(spfData.referencedDomains, fetchFn);
     if (spfRefHit) {
       return spfRefHit;
-    }
-  }
-
-  // Level 5: Parallel DNS-prioritized subdomain / CNAME / MX / apex endpoint probe
-  if (probeImapFn) {
-    const probeHit = await discoverByProbeParallel(domain, mxHosts, fetchFn, probeImapFn);
-    if (probeHit) {
-      return { ...probeHit, source: 'probe' };
     }
   }
 
@@ -816,7 +913,7 @@ async function discoverSingleDomain(
   }
 
   // Level 7: TXT domain verification fallback (e.g. yandex-verification / mailru-verification)
-  const txtRules = matchTxtVerificationRules(txtRecords);
+  const txtRules = matchTxtVerificationRules(autoResult.txtRecords);
   if (txtRules.length === 1) {
     return {
       host: txtRules[0].host,
@@ -862,13 +959,22 @@ export async function discoverImapServer(
   if (!options.skipCache) {
     const cached = getCachedDomain(domain);
     if (cached) return cached;
+    if (getCachedFailure(domain)) {
+      throw new ImapAppError(
+        'DISCOVER_FAILED',
+        `无法自动识别域名 ${domain} 的 IMAP 服务器（刚刚失败过，请稍后重试或点击「配置」手动填写主机与端口）`,
+      );
+    }
   }
 
   const fetchFn = options.fetchFn ?? fetch;
 
   const primaryHit = await discoverSingleDomain(trimmedEmail, domain, fetchFn, options.probeImapFn);
   if (primaryHit) {
-    if (!options.skipCache) setCachedDomain(domain, primaryHit);
+    if (!options.skipCache) {
+      setCachedDomain(domain, primaryHit);
+      domainFailureCache.delete(domain);
+    }
     return primaryHit;
   }
 
@@ -877,10 +983,15 @@ export async function discoverImapServer(
   if (baseDomain && baseDomain !== domain) {
     const parentHit = await discoverSingleDomain(trimmedEmail, baseDomain, fetchFn, options.probeImapFn);
     if (parentHit) {
-      if (!options.skipCache) setCachedDomain(domain, parentHit);
+      if (!options.skipCache) {
+        setCachedDomain(domain, parentHit);
+        domainFailureCache.delete(domain);
+      }
       return parentHit;
     }
   }
+
+  if (!options.skipCache) setCachedFailure(domain);
 
   throw new ImapAppError(
     'DISCOVER_FAILED',

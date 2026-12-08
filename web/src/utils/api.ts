@@ -1,8 +1,10 @@
 import type {
   ApiResponse,
+  AttachmentResponseData,
   DeleteMessagesResponseData,
   DiscoverResponseData,
   ImapCredentials,
+  MailboxesResponseData,
   MessageDetailResponseData,
   MessagesResponseData,
   TranslateResponseData,
@@ -71,21 +73,42 @@ export function apiVerify(creds: ImapCredentials, signal?: AbortSignal): Promise
 }
 
 export function apiFetchMessages(
-  creds: ImapCredentials & { page: number; pageSize: number },
+  creds: ImapCredentials & { page: number; pageSize: number; mailbox?: string; search?: string },
   signal?: AbortSignal,
 ): Promise<MessagesResponseData> {
   return postApi('/api/imap/messages', creds, signal);
 }
 
 export function apiFetchMessageDetail(
-  creds: ImapCredentials & { uid: number },
+  creds: ImapCredentials & { uid: number; mailbox?: string; size?: number },
   signal?: AbortSignal,
 ): Promise<MessageDetailResponseData> {
   return postApi('/api/imap/message', creds, signal);
 }
 
+export function apiFetchMailboxes(
+  creds: ImapCredentials,
+  signal?: AbortSignal,
+): Promise<MailboxesResponseData> {
+  return postApi('/api/imap/mailboxes', creds, signal);
+}
+
+export function apiFetchAttachment(
+  creds: ImapCredentials & {
+    uid: number;
+    part?: string;
+    index?: number;
+    mailbox?: string;
+    filename?: string;
+    mimeType?: string;
+  },
+  signal?: AbortSignal,
+): Promise<AttachmentResponseData> {
+  return postApi('/api/imap/attachment', creds, signal);
+}
+
 export function apiDeleteMessages(
-  creds: ImapCredentials & { uids: number[] },
+  creds: ImapCredentials & { uids: number[]; mailbox?: string },
   signal?: AbortSignal,
 ): Promise<DeleteMessagesResponseData> {
   return postApi('/api/imap/messages/delete', creds, signal);

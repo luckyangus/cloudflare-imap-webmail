@@ -1,5 +1,7 @@
 import type {
   AccountItem,
+  AttachmentMeta,
+  MailboxInfo,
   MessageDetailResponseData,
   MessageSummary,
 } from '../../src/types';
@@ -16,6 +18,8 @@ import { ToastManager } from './components/Toast';
 import {
   ApiClientError,
   apiDeleteMessages,
+  apiFetchAttachment,
+  apiFetchMailboxes,
   apiFetchMessageDetail,
   apiFetchMessages,
 } from './utils/api';
@@ -55,6 +59,10 @@ interface AppState {
   activeMessageUid: number | null;
   unreadOnly: boolean;
   messageSearch: string;
+  /** Debounced term actually sent to the server (server-side search). */
+  serverSearch: string;
+  mailbox: string;
+  mailboxes: MailboxInfo[];
   autoRefresh: boolean;
   detailLoading: boolean;
   detailError: string | null;
@@ -89,6 +97,9 @@ const state: AppState = {
   activeMessageUid: null,
   unreadOnly: false,
   messageSearch: '',
+  serverSearch: '',
+  mailbox: 'INBOX',
+  mailboxes: [],
   autoRefresh: true,
   detailLoading: false,
   detailError: null,
@@ -114,6 +125,7 @@ let mailboxAbortController: AbortController | null = null;
 let silentRefreshAbortController: AbortController | null = null;
 let silentRefreshInFlight = false;
 let autoRefreshTimer: number | null = null;
+let searchTimer: number | null = null;
 let detailAbortController: AbortController | null = null;
 let translateAbortController: AbortController | null = null;
 
@@ -182,13 +194,54 @@ function applyTheme(theme: ThemePreference): void {
   }
 }
 
+function scheduleServerSearch(query: string): void {
+  if (searchTimer !== null) {
+    window.clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+  const term = query.trim();
+  searchTimer = window.setTimeout(() => {
+    searchTimer = null;
+    if (!state.selectedAccountId) return;
+    if (term === state.serverSearch) return;
+    state.serverSearch = term;
+    void loadMailboxPage(1, true);
+  }, 450);
+}
+
 function getSelectedAccount(): AccountItem | null {
   if (!state.selectedAccountId) return null;
   return state.accounts.find((a) => a.id === state.selectedAccountId) ?? null;
 }
 
+let persistTimer: number | null = null;
+
 function persistAccounts(): void {
+  if (persistTimer !== null) return;
+  persistTimer = window.setTimeout(() => {
+    persistTimer = null;
+    saveStoredAccounts(state.accounts);
+  }, 400);
+}
+
+function flushPersistAccounts(): void {
+  if (persistTimer !== null) {
+    window.clearTimeout(persistTimer);
+    persistTimer = null;
+  }
   saveStoredAccounts(state.accounts);
+}
+
+function sameMessageWindow(a: MessageSummary[], b: MessageSummary[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (!x || !y) return false;
+    if (x.uid !== y.uid || x.size !== y.size || x.seen !== y.seen) return false;
+    if (x.subject !== y.subject || x.from !== y.from || x.date !== y.date) return false;
+  }
+  return true;
 }
 
 function updateAccountById(id: string, updater: (item: AccountItem) => AccountItem): void {
@@ -269,6 +322,7 @@ const listView = new MessageListPaneView(document.getElementById('pane-messages'
     if (state.selectedAccountId) {
       invalidateAccountCaches(state.selectedAccountId);
     }
+    void loadMailboxes();
     void loadMailboxPage(state.page, true);
   },
   onToggleSelectAll: (checked) => {
@@ -306,7 +360,29 @@ const listView = new MessageListPaneView(document.getElementById('pane-messages'
   },
   onSearchChange: (query) => {
     state.messageSearch = query;
+    if (!query.trim()) {
+      // Clearing the box returns to the plain mailbox listing immediately.
+      if (state.serverSearch) {
+        state.serverSearch = '';
+        void loadMailboxPage(1, true);
+      } else {
+        renderMessageList();
+      }
+      return;
+    }
     renderMessageList();
+    scheduleServerSearch(query);
+  },
+  onFolderChange: (mailbox) => {
+    if (mailbox === state.mailbox) return;
+    state.mailbox = mailbox;
+    state.selectedUids.clear();
+    state.activeMessageUid = null;
+    state.detail = null;
+    if (state.selectedAccountId) {
+      invalidateAccountCaches(state.selectedAccountId);
+    }
+    void loadMailboxPage(1, true);
   },
   onAutoRefreshChange: (enabled) => {
     state.autoRefresh = enabled;
@@ -332,6 +408,9 @@ const detailView = new MessageDetailPaneView(
   },
   () => {
     void handleToggleTranslate();
+  },
+  (meta, button) => {
+    void handleDownloadAttachment(meta, button);
   },
 );
 
@@ -402,6 +481,10 @@ function resetMailboxAndDetail(): void {
   silentRefreshInFlight = false;
   detailAbortController?.abort();
   translateAbortController?.abort();
+  if (searchTimer !== null) {
+    window.clearTimeout(searchTimer);
+    searchTimer = null;
+  }
   state.messages = [];
   state.totalMessages = 0;
   state.page = 1;
@@ -411,6 +494,9 @@ function resetMailboxAndDetail(): void {
   state.activeMessageUid = null;
   state.unreadOnly = false;
   state.messageSearch = '';
+  state.serverSearch = '';
+  state.mailbox = 'INBOX';
+  state.mailboxes = [];
   state.detailLoading = false;
   state.detailError = null;
   state.detail = null;
@@ -503,8 +589,10 @@ function renderMessageList(): void {
     selectedUids: state.selectedUids,
     activeMessageUid: state.activeMessageUid,
     unreadOnly: state.unreadOnly,
-    searchQuery: state.messageSearch,
+    searchQuery: state.serverSearch ? '' : state.messageSearch,
     autoRefresh: state.autoRefresh,
+    mailbox: state.mailbox,
+    mailboxes: state.mailboxes,
   });
 }
 
@@ -642,7 +730,27 @@ async function selectAccount(id: string): Promise<void> {
   state.selectedAccountId = id;
   resetMailboxAndDetail();
   renderAll();
+  void loadMailboxes();
   await loadMailboxPage(1);
+}
+
+async function loadMailboxes(): Promise<void> {
+  const account = getSelectedAccount();
+  if (!account?.imapHost) return;
+  try {
+    const res = await apiFetchMailboxes({
+      email: account.email,
+      password: account.password,
+      host: account.imapHost,
+      port: account.imapPort,
+      tlsMode: account.tlsMode,
+    });
+    if (getSelectedAccount()?.id !== account.id) return;
+    state.mailboxes = Array.isArray(res.mailboxes) ? res.mailboxes : [];
+    renderMessageList();
+  } catch {
+    // The folder list is a convenience; fall back to INBOX-only on failure.
+  }
 }
 
 function syncAutoRefreshTimer(): void {
@@ -665,6 +773,7 @@ function syncAutoRefreshTimer(): void {
       state.autoRefresh &&
       !state.messagesLoading &&
       !silentRefreshInFlight &&
+      !state.serverSearch &&
       document.visibilityState === 'visible'
     ) {
       void loadMailboxPage(1, true, { silent: true });
@@ -685,7 +794,9 @@ async function loadMailboxPage(
     return;
   }
 
-  const cacheKey = `${account.id}:${page}`;
+  const mailbox = state.mailbox || 'INBOX';
+  const searchTerm = state.serverSearch;
+  const cacheKey = `${account.id}:${mailbox}:${searchTerm}:${page}`;
   if (!forceRefresh && !silent) {
     const cached = mailboxCache.get(cacheKey);
     if (cached) {
@@ -736,6 +847,8 @@ async function loadMailboxPage(
         tlsMode: account.tlsMode,
         page,
         pageSize: PAGE_SIZE,
+        mailbox,
+        search: searchTerm || undefined,
       },
       signal,
     );
@@ -803,7 +916,7 @@ async function loadMailboxPage(
     }));
 
     // A no-op refresh should not replace focused rows or dismiss an open menu.
-    if (silent && oldTotal === res.total && JSON.stringify(oldMessages) === JSON.stringify(res.messages)) {
+    if (silent && oldTotal === res.total && sameMessageWindow(oldMessages, res.messages)) {
       return;
     }
 
@@ -853,7 +966,7 @@ async function loadMessageDetail(uid: number): Promise<void> {
   state.translating = false;
   state.translatedDetail = null;
 
-  const cacheKey = `${account.id}:${uid}`;
+  const cacheKey = `${account.id}:${state.mailbox}:${uid}`;
   const cached = detailCache.get(cacheKey);
   if (cached) {
     state.activeMessageUid = uid;
@@ -887,6 +1000,8 @@ async function loadMessageDetail(uid: number): Promise<void> {
         port: account.imapPort,
         tlsMode: account.tlsMode,
         uid,
+        mailbox: state.mailbox || 'INBOX',
+        size: state.messages.find((m) => m.uid === uid)?.size,
       },
       signal,
     );
@@ -999,6 +1114,7 @@ async function handleBatchDelete(targetUids?: number[]): Promise<void> {
       host: account.imapHost,
       port: account.imapPort,
       tlsMode: account.tlsMode,
+      mailbox: state.mailbox || 'INBOX',
       uids,
     });
 
@@ -1026,6 +1142,68 @@ async function handleBatchDelete(targetUids?: number[]): Promise<void> {
       err instanceof ApiClientError ? `[${err.code}] ${err.message}` : '批量删除邮件失败';
     renderMessageList();
     toast.show(state.messagesError, 'error');
+  }
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binary = atob(base64);
+  const chunkSize = 0x8000;
+  const chunks: BlobPart[] = [];
+  for (let i = 0; i < binary.length; i += chunkSize) {
+    const slice = binary.slice(i, i + chunkSize);
+    const buffer = new ArrayBuffer(slice.length);
+    const bytes = new Uint8Array(buffer);
+    for (let j = 0; j < slice.length; j++) bytes[j] = slice.charCodeAt(j);
+    chunks.push(buffer);
+  }
+  return new Blob(chunks, { type: mimeType || 'application/octet-stream' });
+}
+
+async function handleDownloadAttachment(
+  meta: AttachmentMeta,
+  button: HTMLButtonElement,
+): Promise<void> {
+  const account = getSelectedAccount();
+  const uid = state.detail?.uid;
+  if (!account || !uid) return;
+
+  const originalLabel = button.textContent ?? '';
+  button.disabled = true;
+  button.textContent = '下载中…';
+
+  try {
+    const res = await apiFetchAttachment({
+      email: account.email,
+      password: account.password,
+      host: account.imapHost,
+      port: account.imapPort,
+      tlsMode: account.tlsMode,
+      mailbox: state.mailbox || 'INBOX',
+      uid,
+      part: meta.part || undefined,
+      index: meta.index,
+      filename: meta.filename,
+      mimeType: meta.mimeType,
+    });
+
+    const blob = base64ToBlob(res.content, res.mimeType || meta.mimeType);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = res.filename || meta.filename || 'attachment';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    toast.show(`已下载附件 ${link.download}`, 'success');
+  } catch (err) {
+    toast.show(
+      err instanceof ApiClientError ? `下载附件失败: ${err.message}` : '下载附件失败',
+      'error',
+    );
+  } finally {
+    button.disabled = false;
+    button.textContent = originalLabel;
   }
 }
 
@@ -1109,6 +1287,10 @@ clearLocalBtn.addEventListener('click', async () => {
   translationCache.clear();
   mailboxCache.clear();
   latestMailboxState.clear();
+  if (persistTimer !== null) {
+    window.clearTimeout(persistTimer);
+    persistTimer = null;
+  }
   clearAllStoredData();
   state.accounts = [];
   state.selectedAccountId = null;
@@ -1147,7 +1329,12 @@ for (const rail of document.querySelectorAll<HTMLElement>('[data-expand-pane]'))
 }
 
 function requestSilentRefresh(): void {
-  if (document.visibilityState === 'visible' && state.autoRefresh && getSelectedAccount()) {
+  if (
+    document.visibilityState === 'visible' &&
+    state.autoRefresh &&
+    !state.serverSearch &&
+    getSelectedAccount()
+  ) {
     void loadMailboxPage(1, true, { silent: true });
   }
 }
@@ -1158,6 +1345,7 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('online', requestSilentRefresh);
 window.addEventListener('focus', requestSilentRefresh);
+window.addEventListener('pagehide', flushPersistAccounts);
 
 installDialogLightDismissFallback();
 applyTheme(state.theme);

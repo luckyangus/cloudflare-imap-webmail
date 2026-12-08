@@ -1,22 +1,35 @@
 import type {
+  AttachmentMeta,
+  AttachmentResponseData,
   DeleteMessagesResponseData,
   DiscoverSource,
   ImapCredentials,
   ImapServerConfig,
+  MailboxInfo,
+  MailboxesResponseData,
   MessageDetailResponseData,
   MessagesResponseData,
   MessageSummary,
   VerifyResponseData,
 } from '../types';
+import { collectInlineImageParts, parseBodyStructure, type ParsedBodyStructure } from './bodystructure';
 import { discoverImapServer, type DiscoverDependencies } from './discover';
 import { ImapAppError, isValidEmail, isValidHost, isValidPort } from './errors';
-import { parseRawEmailMessage } from './mime';
+import { parseListResponse } from './mailbox';
+import {
+  applyInlineImages,
+  decodeBodyPart,
+  decodeTransferEncoding,
+  parseHeaderBlock,
+  parseRawEmailMessage,
+  toBase64,
+} from './mime';
 import {
   compressUidSet,
   extractCapabilitiesFromResponse,
   ImapStreamReader,
-  parseFetchDetailResponse,
   parseFetchListResponse,
+  parseFetchPartMap,
   type ParsedImapResponse,
   withTimeout,
 } from './parser';
@@ -26,7 +39,13 @@ import { cloudflareSocketConnector, type ImapSocket, type SocketConnector } from
 const CONNECT_TIMEOUT_MS = 7000;
 const COMMAND_TIMEOUT_MS = 10000;
 const LOGOUT_WRITE_TIMEOUT_MS = 500;
-const MAX_MESSAGE_BYTES = 5 * 1024 * 1024;
+/** Hard ceiling for one literal block (body part / attachment). */
+const MAX_MESSAGE_BYTES = 20 * 1024 * 1024;
+/** Above this size the body is fetched part-by-part instead of as one blob. */
+const SMALL_MESSAGE_BYTES = 512 * 1024;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES = 256 * 1024;
+const MAX_INLINE_IMAGE_TOTAL = 1024 * 1024;
 const MAX_DELETE_BATCH = 500;
 
 const textEncoder = new TextEncoder();
@@ -467,7 +486,9 @@ async function withImapSession<T>(
     conn: ImapConnection;
     config: { host: string; port: number; tlsMode: 'tls' | 'starttls'; discoverSource: DiscoverSource };
     totalMessages: number;
+    selectedMailbox: string;
   }) => Promise<T>,
+  sessionOptions: { mailbox?: string; select?: boolean } = {},
 ): Promise<T> {
   const config = await resolveTargetConfig(creds, options);
   const connector = options.connector ?? cloudflareSocketConnector;
@@ -503,7 +524,7 @@ async function withImapSession<T>(
       if (err instanceof ImapAppError) throw err;
       throw new ImapAppError(
         'CONNECT_REFUSED',
-        `连接 ${config.host}:${config.port} 失败或 TLS 握手被拒绝`,
+        `连接 ${config.host}:${config.port} 失败或 TLS 握手被拒绝（若服务商证书未覆盖该主机名，请在「配置」中填写其证书有效的服务商主机名）`,
         err instanceof Error ? err.message : String(err),
         { cause: err },
       );
@@ -535,30 +556,36 @@ async function withImapSession<T>(
       ]);
     }
 
-    const selectRes = await conn.execute('SELECT', [{ type: 'string', value: 'INBOX' }]);
-    if (selectRes.status !== 'OK') {
-      const lowerSelect = selectRes.taggedLine.toLowerCase();
-      if (lowerSelect.includes('unsafe login')) {
+    const mailbox = sessionOptions.mailbox?.trim() || 'INBOX';
+    let totalMessages = 0;
+
+    if (sessionOptions.select !== false) {
+      const selectRes = await conn.execute('SELECT', [{ type: 'string', value: mailbox }]);
+      if (selectRes.status !== 'OK') {
+        const lowerSelect = selectRes.taggedLine.toLowerCase();
+        if (lowerSelect.includes('unsafe login')) {
+          throw new ImapAppError(
+            'AUTH_FAILED',
+            '被服务器风控拦截（Unsafe Login），请检查授权码及 IMAP 权限',
+            selectRes.taggedLine,
+          );
+        }
         throw new ImapAppError(
-          'AUTH_FAILED',
-          '被服务器风控拦截（Unsafe Login），请检查授权码及 IMAP 权限',
+          'IMAP_ERROR',
+          `无法打开邮件夹 ${mailbox}（SELECT 被拒绝）`,
           selectRes.taggedLine,
         );
       }
-      throw new ImapAppError('IMAP_ERROR', '无法打开收件箱 (SELECT INBOX)', selectRes.taggedLine);
+      totalMessages = parseExistsCount(selectRes.untagged);
     }
 
-    const totalMessages = parseExistsCount(selectRes.untagged);
-    return await handler({ conn, config, totalMessages });
+    return await handler({ conn, config, totalMessages, selectedMailbox: mailbox });
   } catch (err) {
     if (err instanceof ImapAppError) throw err;
     const rawMsg = err instanceof Error ? err.message : String(err);
-    throw new ImapAppError(
-      'CONNECT_REFUSED',
-      `连接 ${config.host}:${config.port} 中断或 TLS 证书校验失败（如证书域名不匹配，请点击「配置」填写服务商真实主机名）`,
-      rawMsg,
-      { cause: err },
-    );
+    // Only socket-level failures are connection problems; errors raised by the handler or by
+    // MIME parsing must not be reported as TLS/certificate failures.
+    throw new ImapAppError('IMAP_ERROR', 'IMAP 会话处理异常（连接已建立）', rawMsg, { cause: err });
   } finally {
     await conn.sendLogoutFast();
     await conn.close();
@@ -578,8 +605,56 @@ export async function verifyImapAccount(
   }));
 }
 
+export interface FetchMessagesInput extends ImapCredentials {
+  mailbox?: string;
+  search?: string;
+}
+
+function parseUidSearchResponse(untagged: ParsedImapResponse[]): number[] {
+  const uids: number[] = [];
+  for (const resp of untagged) {
+    if (resp.tokens[0] !== '*') continue;
+    const keyword = typeof resp.tokens[1] === 'string' ? resp.tokens[1].toUpperCase() : '';
+    if (keyword !== 'SEARCH') continue;
+    for (let i = 2; i < resp.tokens.length; i++) {
+      const value = Number(resp.tokens[i]);
+      if (Number.isInteger(value) && value > 0) uids.push(value);
+    }
+  }
+  return uids;
+}
+
+/** Stable UID list for the selected mailbox (UIDs never shift, unlike sequence numbers). */
+async function searchAllUids(conn: ImapConnection): Promise<number[]> {
+  const res = await conn.execute('UID', [{ type: 'raw', text: 'SEARCH ALL' }]);
+  if (res.status !== 'OK') {
+    throw new ImapAppError('IMAP_ERROR', '获取邮件 UID 列表失败', res.taggedLine);
+  }
+  return parseUidSearchResponse(res.untagged).sort((a, b) => a - b);
+}
+
+async function searchUids(conn: ImapConnection, term: string): Promise<number[]> {
+  const asciiOnly = /^[\x20-\x7e]+$/.test(term);
+  const attempts: CommandArg[][] = asciiOnly
+    ? [[{ type: 'raw', text: 'SEARCH TEXT' }, { type: 'string', value: term }]]
+    : [
+        [{ type: 'raw', text: 'SEARCH CHARSET UTF-8 TEXT' }, { type: 'string', value: term }],
+        [{ type: 'raw', text: 'SEARCH CHARSET UTF-8 SUBJECT' }, { type: 'string', value: term }],
+      ];
+
+  let lastLine = '';
+  for (const args of attempts) {
+    const res = await conn.execute('UID', args);
+    if (res.status === 'OK') {
+      return parseUidSearchResponse(res.untagged).sort((a, b) => a - b);
+    }
+    lastLine = res.taggedLine;
+  }
+  throw new ImapAppError('IMAP_ERROR', '服务器不支持该搜索条件（可尝试缩短关键词）', lastLine);
+}
+
 export async function fetchImapMessages(
-  creds: ImapCredentials,
+  creds: FetchMessagesInput,
   pageInput = 1,
   pageSizeInput = 20,
   options: ImapClientOptions = {},
@@ -587,70 +662,204 @@ export async function fetchImapMessages(
   const page = Number.isInteger(pageInput) && pageInput >= 1 ? pageInput : 1;
   const pageSize =
     Number.isInteger(pageSizeInput) && pageSizeInput >= 1 ? Math.min(pageSizeInput, 50) : 20;
+  const mailbox = creds.mailbox?.trim() || 'INBOX';
+  const search = creds.search?.trim() ?? '';
 
-  return withImapSession(creds, options, async ({ conn, config, totalMessages }) => {
-    if (totalMessages === 0) {
-      return {
-        total: 0,
+  return withImapSession(
+    creds,
+    options,
+    async ({ conn, config }) => {
+      const uids = search ? await searchUids(conn, search) : await searchAllUids(conn);
+      const total = uids.length;
+
+      const base = {
+        total,
         page,
         pageSize,
-        messages: [],
+        mailbox,
+        search: search || undefined,
         host: config.host,
         port: config.port,
         tlsMode: config.tlsMode,
         discoverSource: config.discoverSource,
       };
-    }
 
-    const end = totalMessages - (page - 1) * pageSize;
-    if (end < 1) {
-      return {
-        total: totalMessages,
-        page,
-        pageSize,
-        messages: [],
-        host: config.host,
-        port: config.port,
-        tlsMode: config.tlsMode,
-        discoverSource: config.discoverSource,
-      };
-    }
-    const start = Math.max(1, end - pageSize + 1);
-
-    const fetchRes = await conn.execute('FETCH', [
-      { type: 'raw', text: `${start}:${end}` },
-      { type: 'raw', text: '(UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)' },
-    ]);
-
-    if (fetchRes.status !== 'OK') {
-      throw new ImapAppError('IMAP_ERROR', '获取邮件列表失败', fetchRes.taggedLine);
-    }
-
-    const messages: MessageSummary[] = [];
-    for (const resp of fetchRes.untagged) {
-      const item = parseFetchListResponse(resp.tokens);
-      if (item) {
-        messages.push(item);
+      const end = total - (page - 1) * pageSize;
+      if (total === 0 || end < 1) {
+        return { ...base, messages: [] as MessageSummary[] };
       }
+
+      const start = Math.max(1, end - pageSize + 1);
+      const window = uids.slice(start - 1, end);
+      if (window.length === 0) {
+        return { ...base, messages: [] as MessageSummary[] };
+      }
+
+      const { uidSet } = compressUidSet(window);
+      const fetchRes = await conn.execute('UID', [
+        { type: 'raw', text: `FETCH ${uidSet} (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)` },
+      ]);
+
+      if (fetchRes.status !== 'OK') {
+        throw new ImapAppError('IMAP_ERROR', '获取邮件列表失败', fetchRes.taggedLine);
+      }
+
+      const messages: MessageSummary[] = [];
+      for (const resp of fetchRes.untagged) {
+        const item = parseFetchListResponse(resp.tokens);
+        if (item) {
+          messages.push(item);
+        }
+      }
+
+      messages.sort((a, b) => b.uid - a.uid);
+
+      return { ...base, messages };
+    },
+    { mailbox },
+  );
+}
+
+export interface FetchDetailInput extends ImapCredentials {
+  mailbox?: string;
+  size?: number;
+}
+
+async function fetchRawMessage(
+  conn: ImapConnection,
+  uid: number,
+  maxBytes: number,
+): Promise<Uint8Array | undefined> {
+  const bodyRes = await conn.execute(
+    'UID',
+    [{ type: 'raw', text: `FETCH ${uid} (BODY.PEEK[])` }],
+    COMMAND_TIMEOUT_MS,
+    maxBytes,
+  );
+
+  if (bodyRes.status !== 'OK') {
+    throw new ImapAppError('IMAP_ERROR', '拉取邮件正文失败', bodyRes.taggedLine);
+  }
+
+  for (const resp of bodyRes.untagged) {
+    const parsed = parseFetchPartMap(resp.tokens);
+    const bytes = parsed?.parts.get('');
+    if (bytes && bytes.byteLength > 0) return bytes;
+  }
+  return undefined;
+}
+
+/**
+ * Fetches only the RFC822 header plus the text/plain and text/html body parts, so a message
+ * with a large attachment stays readable (and stays fast) regardless of total size.
+ * Returns undefined when the structure cannot be used and the caller should fall back.
+ */
+async function fetchDetailViaParts(
+  conn: ImapConnection,
+  uid: number,
+): Promise<MessageDetailResponseData | undefined> {
+  const metaRes = await conn.execute(
+    'UID',
+    [{ type: 'raw', text: `FETCH ${uid} (BODYSTRUCTURE BODY.PEEK[HEADER] RFC822.SIZE)` }],
+    COMMAND_TIMEOUT_MS,
+    MAX_MESSAGE_BYTES,
+  );
+  if (metaRes.status !== 'OK') return undefined;
+
+  let structure: ParsedBodyStructure | undefined;
+  let headerBytes: Uint8Array | undefined;
+  let totalSize = 0;
+
+  for (const resp of metaRes.untagged) {
+    const parsed = parseFetchPartMap(resp.tokens);
+    if (!parsed) continue;
+    if (parsed.bodyStructure) structure = parseBodyStructure(parsed.bodyStructure);
+    const header = parsed.parts.get('HEADER');
+    if (header) headerBytes = header;
+    if (parsed.size) totalSize = parsed.size;
+  }
+
+  if (!structure || structure.protectedContent) return undefined;
+
+  const htmlPart = structure.textHtml;
+  const plainPart = structure.textPlain;
+  if (!htmlPart && !plainPart) return undefined;
+
+  const inlineImages = collectInlineImageParts(
+    structure,
+    MAX_INLINE_IMAGE_BYTES,
+    MAX_INLINE_IMAGE_TOTAL,
+  );
+
+  const wanted = [htmlPart, plainPart, ...inlineImages].filter(
+    (part): part is NonNullable<typeof part> => Boolean(part),
+  );
+  if (wanted.length === 0) return undefined;
+
+  const sections = wanted.map((part) => `BODY.PEEK[${part.path}]`).join(' ');
+  const bodyRes = await conn.execute(
+    'UID',
+    [{ type: 'raw', text: `FETCH ${uid} (${sections})` }],
+    COMMAND_TIMEOUT_MS,
+    MAX_MESSAGE_BYTES,
+  );
+  if (bodyRes.status !== 'OK') return undefined;
+
+  const fetched = new Map<string, Uint8Array>();
+  for (const resp of bodyRes.untagged) {
+    const parsed = parseFetchPartMap(resp.tokens);
+    if (!parsed) continue;
+    for (const [section, bytes] of parsed.parts) {
+      if (bytes.byteLength > 0) fetched.set(section, bytes);
     }
+  }
 
-    messages.sort((a, b) => b.uid - a.uid);
+  const emptyHeader = { subject: '', from: '', to: [] as string[], cc: [] as string[], date: '' };
+  const header = headerBytes ? await parseHeaderBlock(headerBytes) : emptyHeader;
 
-    return {
-      total: totalMessages,
-      page,
-      pageSize,
-      messages,
-      host: config.host,
-      port: config.port,
-      tlsMode: config.tlsMode,
-      discoverSource: config.discoverSource,
-    };
-  });
+  const htmlDecoded = htmlPart
+    ? await decodeBodyPart(htmlPart, fetched.get(htmlPart.path) ?? new Uint8Array(0))
+    : { text: '', html: '' };
+  const plainDecoded = plainPart
+    ? await decodeBodyPart(plainPart, fetched.get(plainPart.path) ?? new Uint8Array(0))
+    : { text: '', html: '' };
+
+  const images: Array<{ contentId?: string; mimeType: string; bytes: Uint8Array }> = [];
+  for (const part of inlineImages) {
+    const bytes = fetched.get(part.path);
+    if (!bytes || bytes.byteLength === 0) continue;
+    images.push({
+      contentId: part.contentId,
+      mimeType: `${part.type}/${part.subtype}`.toLowerCase(),
+      bytes,
+    });
+  }
+
+  const attachments: AttachmentMeta[] = structure.attachments.map((part, index) => ({
+    filename: part.filename || `part-${part.path}`,
+    mimeType: `${part.type}/${part.subtype}`.toLowerCase(),
+    size: part.size,
+    part: part.path,
+    inline: part.disposition === 'INLINE',
+    index,
+  }));
+
+  return {
+    uid,
+    subject: header.subject,
+    from: header.from,
+    to: header.to,
+    cc: header.cc,
+    date: header.date,
+    text: plainDecoded.text,
+    html: applyInlineImages(htmlDecoded.html, images),
+    attachments,
+    truncated: totalSize > MAX_MESSAGE_BYTES,
+  };
 }
 
 export async function fetchImapMessageDetail(
-  creds: ImapCredentials,
+  creds: FetchDetailInput,
   uid: number,
   options: ImapClientOptions = {},
 ): Promise<MessageDetailResponseData> {
@@ -658,45 +867,43 @@ export async function fetchImapMessageDetail(
     throw new ImapAppError('INVALID_PARAMS', '非法的邮件 UID');
   }
 
-  return withImapSession(creds, options, async ({ conn }) => {
-    // Single-RTT fetch: stream reader immediately rejects literals larger than MAX_MESSAGE_BYTES
-    const bodyRes = await conn.execute(
-      'UID',
-      [{ type: 'raw', text: `FETCH ${uid} (BODY.PEEK[])` }],
-      COMMAND_TIMEOUT_MS,
-      MAX_MESSAGE_BYTES,
-    );
+  const mailbox = creds.mailbox?.trim() || 'INBOX';
+  const sizeHint = Number(creds.size);
 
-    if (bodyRes.status !== 'OK') {
-      throw new ImapAppError('IMAP_ERROR', '拉取邮件正文失败', bodyRes.taggedLine);
-    }
+  return withImapSession(
+    creds,
+    options,
+    async ({ conn }) => {
+      const preferParts = !Number.isFinite(sizeHint) || sizeHint <= 0 || sizeHint > SMALL_MESSAGE_BYTES;
 
-    let rawBytes: Uint8Array | undefined;
-    for (const resp of bodyRes.untagged) {
-      const parsed = parseFetchDetailResponse(resp.tokens);
-      if (parsed?.bodyBytes) {
-        rawBytes = parsed.bodyBytes;
-        break;
+      if (preferParts) {
+        const viaParts = await fetchDetailViaParts(conn, uid);
+        if (viaParts) return viaParts;
       }
-    }
 
-    if (!rawBytes) {
-      throw new ImapAppError('IMAP_ERROR', `未找到 UID 为 ${uid} 的邮件或邮件内容为空`);
-    }
+      if (Number.isFinite(sizeHint) && sizeHint > MAX_MESSAGE_BYTES) {
+        throw new ImapAppError(
+          'MESSAGE_TOO_LARGE',
+          `邮件大小 (${(sizeHint / (1024 * 1024)).toFixed(1)} MB) 超过 ${MAX_MESSAGE_BYTES / (1024 * 1024)} MB 处理上限`,
+        );
+      }
 
-    if (rawBytes.byteLength > MAX_MESSAGE_BYTES) {
-      throw new ImapAppError(
-        'MESSAGE_TOO_LARGE',
-        `邮件正文大小 (${(rawBytes.byteLength / (1024 * 1024)).toFixed(2)} MB) 超过 5 MB 解析上限`,
-      );
-    }
+      const rawBytes = await fetchRawMessage(conn, uid, MAX_MESSAGE_BYTES);
+      if (!rawBytes) {
+        throw new ImapAppError('IMAP_ERROR', `未找到 UID 为 ${uid} 的邮件或邮件内容为空`);
+      }
+      return await parseRawEmailMessage(rawBytes, uid);
+    },
+    { mailbox },
+  );
+}
 
-    return await parseRawEmailMessage(rawBytes, uid);
-  });
+export interface DeleteMessagesInput extends ImapCredentials {
+  mailbox?: string;
 }
 
 export async function deleteImapMessages(
-  creds: ImapCredentials,
+  creds: DeleteMessagesInput,
   uids: number[],
   options: ImapClientOptions = {},
 ): Promise<DeleteMessagesResponseData> {
@@ -708,6 +915,7 @@ export async function deleteImapMessages(
   }
 
   const { uidSet, uniqueUids } = compressUidSet(uids);
+  const mailbox = creds.mailbox?.trim() || 'INBOX';
 
   return withImapSession(creds, options, async ({ conn }) => {
     const storeRes = await conn.execute('UID', [
@@ -736,5 +944,155 @@ export async function deleteImapMessages(
       deletedCount: uniqueUids.length,
       uids: uniqueUids,
     };
-  });
+    },
+    { mailbox },
+  );
+}
+
+export async function listImapMailboxes(
+  creds: ImapCredentials,
+  options: ImapClientOptions = {},
+): Promise<MailboxesResponseData> {
+  return withImapSession(
+    creds,
+    options,
+    async ({ conn, config }) => {
+      const res = await conn.execute('LIST', [
+        { type: 'string', value: '' },
+        { type: 'string', value: '*' },
+      ]);
+      if (res.status !== 'OK') {
+        throw new ImapAppError('IMAP_ERROR', '获取邮件夹列表失败', res.taggedLine);
+      }
+
+      const mailboxes: MailboxInfo[] = [];
+      const seen = new Set<string>();
+      for (const resp of res.untagged) {
+        const info = parseListResponse(resp.tokens);
+        if (!info || seen.has(info.name)) continue;
+        seen.add(info.name);
+        mailboxes.push(info);
+      }
+
+      return {
+        mailboxes,
+        host: config.host,
+        port: config.port,
+        tlsMode: config.tlsMode,
+        discoverSource: config.discoverSource,
+      };
+    },
+    { select: false },
+  );
+}
+
+export interface AttachmentInput extends ImapCredentials {
+  mailbox?: string;
+  part?: string;
+  index?: number;
+  filename?: string;
+  mimeType?: string;
+}
+
+export async function fetchImapAttachment(
+  creds: AttachmentInput,
+  uid: number,
+  options: ImapClientOptions = {},
+): Promise<AttachmentResponseData> {
+  if (!Number.isInteger(uid) || uid <= 0) {
+    throw new ImapAppError('INVALID_PARAMS', '非法的邮件 UID');
+  }
+
+  const requestedPart = (creds.part ?? '').trim();
+  if (requestedPart && !/^\d+(\.\d+)*$/.test(requestedPart)) {
+    throw new ImapAppError('INVALID_PARAMS', '附件部件路径不合法');
+  }
+  const requestedIndex = Number(creds.index);
+  if (!requestedPart && (!Number.isInteger(requestedIndex) || requestedIndex < 0)) {
+    throw new ImapAppError('INVALID_PARAMS', '缺少附件定位信息');
+  }
+
+  const mailbox = creds.mailbox?.trim() || 'INBOX';
+
+  return withImapSession(
+    creds,
+    options,
+    async ({ conn }) => {
+      let part = requestedPart;
+      let filename = creds.filename;
+      let mimeType = creds.mimeType;
+      let encoding = '';
+
+      // BODYSTRUCTURE is always read: it resolves index -> part path and gives the
+      // Content-Transfer-Encoding, which must be undone before handing bytes to the browser.
+      const metaRes = await conn.execute(
+        'UID',
+        [{ type: 'raw', text: `FETCH ${uid} (BODYSTRUCTURE)` }],
+        COMMAND_TIMEOUT_MS,
+        MAX_MESSAGE_BYTES,
+      );
+
+      let structure: ParsedBodyStructure | undefined;
+      if (metaRes.status === 'OK') {
+        for (const resp of metaRes.untagged) {
+          const parsed = parseFetchPartMap(resp.tokens);
+          if (parsed?.bodyStructure) {
+            structure = parseBodyStructure(parsed.bodyStructure);
+            break;
+          }
+        }
+      }
+
+      if (!part && structure) {
+        const target = structure.attachments[requestedIndex];
+        if (!target) {
+          throw new ImapAppError('IMAP_ERROR', `未找到第 ${requestedIndex + 1} 个附件`);
+        }
+        part = target.path;
+      }
+
+      const knownPart = structure?.parts.find((item) => item.path === part);
+      if (knownPart) {
+        filename = filename || knownPart.filename;
+        mimeType = mimeType || `${knownPart.type}/${knownPart.subtype}`.toLowerCase();
+        encoding = knownPart.encoding;
+      }
+
+      if (!part) {
+        throw new ImapAppError('IMAP_ERROR', '未找到附件部件路径');
+      }
+
+      const res = await conn.execute(
+        'UID',
+        [{ type: 'raw', text: `FETCH ${uid} (BODY.PEEK[${part}])` }],
+        COMMAND_TIMEOUT_MS,
+        MAX_ATTACHMENT_BYTES,
+      );
+      if (res.status !== 'OK') {
+        throw new ImapAppError('IMAP_ERROR', '拉取附件失败', res.taggedLine);
+      }
+
+      let bytes: Uint8Array | undefined;
+      for (const resp of res.untagged) {
+        const parsed = parseFetchPartMap(resp.tokens);
+        const found = parsed?.parts.get(part.toUpperCase());
+        if (found && found.byteLength > 0) {
+          bytes = found;
+          break;
+        }
+      }
+      if (!bytes) {
+        throw new ImapAppError('IMAP_ERROR', `未取到附件内容（part ${part}）`);
+      }
+
+      const decoded = decodeTransferEncoding(bytes, encoding);
+      return {
+        filename: filename || `attachment-${part}`,
+        mimeType: mimeType || 'application/octet-stream',
+        size: decoded.byteLength,
+        content: toBase64(decoded),
+      };
+    },
+    { mailbox },
+  );
 }

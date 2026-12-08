@@ -17,6 +17,9 @@ interface MockImapBehavior {
     subject: string;
     from: string;
     rawRfc822: string;
+    bodyStructure?: string;
+    headers?: string;
+    parts?: Record<string, string>;
   }>;
 }
 
@@ -200,28 +203,85 @@ class MockImapSession {
       return;
     }
 
+    if (upper.startsWith('UID SEARCH')) {
+      const msgs = this.behavior.messages ?? [];
+      const quoted = /"([^"]*)"/.exec(rest);
+      if (upper.includes(' ALL')) {
+        this.pushText(`* SEARCH ${msgs.map((m) => m.uid).join(' ')}\r\n`);
+      } else {
+        const term = (quoted?.[1] ?? '').toLowerCase();
+        const hits = msgs.filter((m) => m.subject.toLowerCase().includes(term));
+        this.pushText(`* SEARCH ${hits.map((m) => m.uid).join(' ')}\r\n`);
+      }
+      this.pushText(`${tag} OK UID SEARCH completed\r\n`);
+      return;
+    }
+
     if (upper.startsWith('UID FETCH ')) {
       const parts = rest.split(' ');
-      const uid = Number(parts[2]);
-      const msg = (this.behavior.messages ?? []).find((m) => m.uid === uid);
-      if (!msg) {
-        this.pushText(`${tag} OK UID FETCH completed\r\n`);
-        return;
+      const setStr = parts[2] ?? '';
+      const argsPart = rest.slice(rest.indexOf(setStr) + setStr.length).trim();
+
+      const uids: number[] = [];
+      for (const chunk of setStr.split(',')) {
+        const [aStr, bStr] = chunk.split(':');
+        const rangeStart = Number(aStr);
+        const rangeEnd = bStr === undefined ? rangeStart : Number(bStr);
+        for (let u = rangeStart; u <= rangeEnd; u++) uids.push(u);
       }
-      if (upper.includes('RFC822.SIZE')) {
-        this.pushText(`* 1 FETCH (UID ${msg.uid} RFC822.SIZE ${msg.size})\r\n`);
-        this.pushText(`${tag} OK UID FETCH completed\r\n`);
-        return;
+
+      const msgs = this.behavior.messages ?? [];
+      for (const uid of uids) {
+        const msg = msgs.find((m) => m.uid === uid);
+        if (!msg) continue;
+        const seq = msgs.indexOf(msg) + 1;
+
+        if (argsPart.includes('BODYSTRUCTURE')) {
+          const struct =
+            msg.bodyStructure ?? '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)';
+          const headerBytes = this.encoder.encode(msg.headers ?? 'Subject: mock\r\n\r\n');
+          this.pushText(
+            `* ${seq} FETCH (UID ${msg.uid} BODYSTRUCTURE ${struct} RFC822.SIZE ${msg.size} BODY[HEADER] {${headerBytes.byteLength}}\r\n`,
+          );
+          this.controller.enqueue(headerBytes);
+          this.pushText(')\r\n');
+          this.pushText(`${tag} OK UID FETCH completed\r\n`);
+          continue;
+        }
+
+        if (argsPart.includes('BODY.PEEK[]') || argsPart.includes('BODY[]')) {
+          const rawBytes = this.encoder.encode(msg.rawRfc822);
+          this.pushText(`* ${seq} FETCH (UID ${msg.uid} BODY[] {${rawBytes.byteLength}}\r\n`);
+          this.controller.enqueue(rawBytes);
+          this.pushText(')\r\n');
+          continue;
+        }
+
+        if (argsPart.includes('FLAGS') && argsPart.includes('ENVELOPE')) {
+          const flags = msg.seen ? '\\Seen' : '';
+          this.pushText(
+            `* ${seq} FETCH (UID ${msg.uid} FLAGS (${flags}) RFC822.SIZE ${msg.size} INTERNALDATE "01-Dec-2026 06:30:00 +0800" ENVELOPE ("Mon, 1 Dec 2026 06:30:00 +0800" "${msg.subject}" (("Sender" NIL "sender" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<m${msg.uid}@example.com>"))\r\n`,
+          );
+          continue;
+        }
+
+        const sections = Array.from(argsPart.matchAll(/BODY\.PEEK\[([^\]]*)\]/g)).map((m) => m[1]);
+        if (sections.length > 0) {
+          this.pushText(`* ${seq} FETCH (UID ${msg.uid}`);
+          for (const section of sections) {
+            const body = msg.parts?.[section] ?? '';
+            const bytes = this.encoder.encode(body);
+            this.pushText(` BODY[${section}] {${bytes.byteLength}}\r\n`);
+            this.controller.enqueue(bytes);
+          }
+          this.pushText(')\r\n');
+          continue;
+        }
+
+        if (argsPart.includes('RFC822.SIZE')) {
+          this.pushText(`* ${seq} FETCH (UID ${msg.uid} RFC822.SIZE ${msg.size})\r\n`);
+        }
       }
-      if (msg.size > 5 * 1024 * 1024) {
-        // Simulate server advertising >5MB literal size before streaming bytes
-        this.pushText(`* 1 FETCH (UID ${msg.uid} BODY[] {${msg.size}}\r\n`);
-        return;
-      }
-      const rawBytes = this.encoder.encode(msg.rawRfc822);
-      this.pushText(`* 1 FETCH (UID ${msg.uid} BODY[] {${rawBytes.byteLength}}\r\n`);
-      this.controller.enqueue(rawBytes);
-      this.pushText(')\r\n');
       this.pushText(`${tag} OK UID FETCH completed\r\n`);
       return;
     }
@@ -388,11 +448,13 @@ describe('Worker IMAP API & client integration', () => {
         { uid: 1001, size: 300, seen: true, subject: 'Old', from: 'a@b.com', rawRfc822: rawEmail },
         {
           uid: 1002,
-          size: 6 * 1024 * 1024,
+          size: 25 * 1024 * 1024,
           seen: false,
           subject: 'Huge',
           from: 'a@b.com',
           rawRfc822: '',
+          // An unusable structure forces the full-body path, which must refuse >20MB.
+          bodyStructure: '',
         },
         {
           uid: 1003,
@@ -418,7 +480,7 @@ describe('Worker IMAP API & client integration', () => {
     // 2. Fetch detail (MIME + attachment metadata)
     const detailRes = await callApi(
       '/api/imap/message',
-      { email: 'user@qq.com', password: 'pw', uid: 1003 },
+      { email: 'user@qq.com', password: 'pw', uid: 1003, size: rawEmail.length },
       connector,
     );
     expect(detailRes.status).toBe(200);
@@ -426,13 +488,13 @@ describe('Worker IMAP API & client integration', () => {
     expect(detailRes.json.data.from).toBe('测试发件人 <sender@example.com>');
     expect(detailRes.json.data.html).toContain('123456');
     expect(detailRes.json.data.attachments).toEqual([
-      { filename: 'invoice.pdf', mimeType: 'application/pdf', size: 9 },
+      { filename: 'invoice.pdf', mimeType: 'application/pdf', size: 9, part: '', inline: false, index: 0 },
     ]);
 
-    // 3. Reject oversized message (>5MB) before BODY.PEEK[]
+    // 3. Reject a message above the hard ceiling before fetching its body
     const hugeRes = await callApi(
       '/api/imap/message',
-      { email: 'user@qq.com', password: 'pw', uid: 1002 },
+      { email: 'user@qq.com', password: 'pw', uid: 1002, size: 25 * 1024 * 1024 },
       connector,
     );
     expect(hugeRes.status).toBe(413);
@@ -449,6 +511,68 @@ describe('Worker IMAP API & client integration', () => {
     const delCommands = sessions[3].sentCommands;
     expect(delCommands.some((c) => c.includes('UID STORE 1001,1003 +FLAGS.SILENT (\\Deleted)'))).toBe(true);
     expect(delCommands.some((c) => c.includes('UID EXPUNGE 1001,1003'))).toBe(true);
+  });
+
+  it('reads a large message part-by-part and downloads the decoded attachment', async () => {
+    const plainBody = 'hello';
+    const htmlBody = '<p>こんにちは</p>';
+    const b64Attachment = 'QkFTRTY0IQ=='; // "BASE64!"
+
+    const structure =
+      '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 5 1)' +
+      '("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "7BIT" 20 1)' +
+      '("APPLICATION" "OCTET-STREAM" ("NAME" "report.bin") NIL NIL "BASE64" 8 NIL' +
+      ' ("ATTACHMENT" ("FILENAME" "report.bin")))' +
+      '"MIXED" ("BOUNDARY" "b1") NIL NIL)';
+
+    const { connector } = makeConnector({
+      host: 'imap.qq.com',
+      port: 993,
+      acceptPassword: 'pw',
+      messages: [
+        {
+          uid: 2001,
+          size: 900000,
+          seen: false,
+          subject: 'Big',
+          from: 'a@b.com',
+          rawRfc822: '',
+          headers:
+            'From: A <a@b.com>\r\nTo: me@qq.com\r\nSubject: big mail\r\nDate: Tue, 01 Dec 2026 06:30:00 +0800\r\n\r\n',
+          bodyStructure: structure,
+          parts: { '1': plainBody, '2': htmlBody, '3': b64Attachment },
+        },
+      ],
+    });
+
+    const detailRes = await callApi(
+      '/api/imap/message',
+      { email: 'user@qq.com', password: 'pw', uid: 2001, size: 900000 },
+      connector,
+    );
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.json.data.text.trim()).toBe(plainBody);
+    expect(detailRes.json.data.html).toContain('こんにちは');
+    expect(detailRes.json.data.attachments).toEqual([
+      {
+        filename: 'report.bin',
+        mimeType: 'application/octet-stream',
+        size: 8,
+        part: '3',
+        inline: false,
+        index: 0,
+      },
+    ]);
+
+    const attRes = await callApi(
+      '/api/imap/attachment',
+      { email: 'user@qq.com', password: 'pw', uid: 2001, part: '3' },
+      connector,
+    );
+    expect(attRes.status).toBe(200);
+    expect(attRes.json.data.filename).toBe('report.bin');
+    expect(attRes.json.data.size).toBe(7);
+    expect(atob(attRes.json.data.content)).toBe('BASE64!');
   });
 
   it('rejects malformed requests, non-POST methods, and cross-site Sec-Fetch-Site requests', async () => {

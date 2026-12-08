@@ -170,11 +170,11 @@
         </div>
 
         <search class="mailbox-search-bar">
-          <label for="message-search-input" class="visually-hidden">搜索当前页邮件发件人或主题</label>
+          <label for="message-search-input" class="visually-hidden">在服务器端搜索邮件</label>
           <input
             type="search"
             id="message-search-input"
-            placeholder="搜索发件人 / 邮件主题..."
+            placeholder="搜索全部邮件（主题 / 正文 / 发件人）..."
             autocorrect="off"
             autocapitalize="none"
             spellcheck="false"
@@ -183,6 +183,12 @@
         </search>
 
         <div class="mailbox-toolbar">
+          <div class="mailbox-folder-row">
+            <label for="mailbox-folder-select" class="visually-hidden">邮件夹</label>
+            <select id="mailbox-folder-select" class="mailbox-folder-select" disabled>
+              <option value="INBOX">收件箱</option>
+            </select>
+          </div>
           <div class="mailbox-checks">
             <label class="checkbox-inline" for="mailbox-select-all">
               <input type="checkbox" id="mailbox-select-all" disabled>
@@ -202,7 +208,7 @@
       </div>
 
       <div class="pane-scroll">
-        <p class="pane-empty" id="message-list-state">选择一个账号即可查看 INBOX 邮件。</p>
+        <p class="pane-empty" id="message-list-state">选择一个账号即可查看邮件。</p>
         <div class="skeleton-stack" id="message-list-skeleton" aria-hidden="true" hidden>
           <div class="skeleton-row"></div>
           <div class="skeleton-row"></div>
@@ -215,7 +221,7 @@
 
       <footer class="pane-footer">
         <button type="button" class="btn btn-ghost btn-sm" id="page-prev-btn" disabled>上一页</button>
-        <span class="page-info" id="page-info-text">第 0 / 0 页</span>
+        <span class="page-info" id="page-info-text">-</span>
         <button type="button" class="btn btn-ghost btn-sm" id="page-next-btn" disabled>下一页</button>
       </footer>
     </div>

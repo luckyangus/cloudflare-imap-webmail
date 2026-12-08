@@ -1,4 +1,4 @@
-import type { AccountItem, MessageSummary } from '../../../src/types';
+import type { AccountItem, MailboxInfo, MessageSummary } from '../../../src/types';
 import { formatBytes, formatMailDate } from './formatters';
 
 export interface MessageListHandlers {
@@ -12,6 +12,7 @@ export interface MessageListHandlers {
   onUnreadOnlyChange: (unreadOnly: boolean) => void;
   onSearchChange: (query: string) => void;
   onAutoRefreshChange: (enabled: boolean) => void;
+  onFolderChange: (mailbox: string) => void;
 }
 
 export interface MessageListState {
@@ -27,6 +28,8 @@ export interface MessageListState {
   unreadOnly: boolean;
   searchQuery: string;
   autoRefresh: boolean;
+  mailbox: string;
+  mailboxes: MailboxInfo[];
 }
 
 export function filterVisibleMessages(
@@ -46,6 +49,22 @@ export function filterVisibleMessages(
   });
 }
 
+interface FolderSelectElement {
+  value: string;
+  disabled: boolean;
+  options: ArrayLike<{ value: string }> & Iterable<{ value: string }>;
+  replaceChildren: (...nodes: Node[]) => void;
+  appendChild: (node: Node) => Node;
+  addEventListener: (type: string, listener: () => void) => void;
+}
+
+function makeFolderOption(label: string, value: string): Node {
+  const option = document.createElement('option');
+  (option as unknown as { value: string }).value = value;
+  option.textContent = label;
+  return option;
+}
+
 export class MessageListPaneView {
   private accountTitleEl: HTMLElement;
   private accountServerEl: HTMLElement;
@@ -61,6 +80,8 @@ export class MessageListPaneView {
   private prevBtn: HTMLButtonElement;
   private nextBtn: HTMLButtonElement;
   private pageInfoEl: HTMLElement;
+  private folderSelect: FolderSelectElement | null;
+  private folderSignature = '';
   private handlers: MessageListHandlers;
   private contextMenu: HTMLElement;
   private contextTrigger: HTMLElement | null = null;
@@ -106,6 +127,11 @@ export class MessageListPaneView {
     this.prevBtn = root.querySelector<HTMLButtonElement>('#page-prev-btn')!;
     this.nextBtn = root.querySelector<HTMLButtonElement>('#page-next-btn')!;
     this.pageInfoEl = root.querySelector<HTMLElement>('#page-info-text')!;
+    const folderEl = root.querySelector<HTMLElement>('#mailbox-folder-select');
+    this.folderSelect = folderEl ? (folderEl as unknown as FolderSelectElement) : null;
+    this.folderSelect?.addEventListener('change', () => {
+      if (this.folderSelect) this.handlers.onFolderChange(this.folderSelect.value);
+    });
 
     this.refreshBtn.addEventListener('click', () => this.handlers.onRefresh());
     this.searchInput.addEventListener('input', () => {
@@ -141,6 +167,64 @@ export class MessageListPaneView {
       const nextIdx = e.key === 'ArrowDown' ? Math.min(buttons.length - 1, idx + 1) : Math.max(0, idx - 1);
       buttons[nextIdx]?.focus();
     });
+  }
+
+  private describeFolder(folder: MailboxInfo): string {
+    if (folder.name.toUpperCase() === 'INBOX') return '收件箱';
+    const labels: Record<string, string> = {
+      '\\SENT': '已发送',
+      '\\DRAFTS': '草稿',
+      '\\TRASH': '废纸篓',
+      '\\JUNK': '垃圾邮件',
+      '\\ARCHIVE': '归档',
+      '\\FLAGGED': '星标',
+      '\\ALL': '全部邮件',
+      '\\IMPORTANT': '重要',
+    };
+    const label = folder.specialUse ? labels[folder.specialUse.toUpperCase()] : undefined;
+    if (label) return `${label}（${folder.displayName}）`;
+    return folder.displayName;
+  }
+
+  private renderFolderOptions(state: MessageListState): void {
+    const select = this.folderSelect;
+    if (!select) return;
+    const folders =
+      state.mailboxes.length > 0
+        ? state.mailboxes
+        : [
+            {
+              name: 'INBOX',
+              displayName: '收件箱',
+              delimiter: '/',
+              flags: [],
+              selectable: true,
+            } as MailboxInfo,
+          ];
+
+    const signature = folders.map((f) => `${f.name}\u0000${f.displayName}`).join('\u0001');
+    if (signature !== this.folderSignature) {
+      const selectable = folders.filter((f) => f.selectable);
+      const inboxFirst = selectable.slice().sort((a, b) => {
+        const rank = (f: MailboxInfo): number =>
+          f.name.toUpperCase() === 'INBOX' ? 0 : f.specialUse ? 1 : 2;
+        return rank(a) - rank(b);
+      });
+      select.replaceChildren(
+        ...inboxFirst.map((folder) => makeFolderOption(this.describeFolder(folder), folder.name)),
+      );
+      this.folderSignature = signature;
+    }
+
+    const target = state.mailbox || 'INBOX';
+    if (select.value !== target) {
+      const exists = Array.from(select.options).some((option) => option.value === target);
+      if (!exists && target) {
+        select.appendChild(makeFolderOption(target, target));
+      }
+      select.value = target;
+    }
+    select.disabled = state.loading || select.options.length === 0;
   }
 
   private closeContextMenu(restoreFocus = false): void {
@@ -200,14 +284,20 @@ export class MessageListPaneView {
       this.deleteBtn.textContent = '批量删除';
       this.prevBtn.disabled = true;
       this.nextBtn.disabled = true;
-      this.pageInfoEl.textContent = '第 0 / 0 页';
+      this.pageInfoEl.textContent = '-';
+      if (this.folderSelect) {
+        this.folderSelect.disabled = true;
+        this.folderSelect.replaceChildren(makeFolderOption('收件箱', 'INBOX'));
+      }
       this.skeletonEl.hidden = true;
       this.listEl.replaceChildren();
       this.stateBannerEl.hidden = false;
       this.stateBannerEl.className = 'pane-empty';
-      this.stateBannerEl.textContent = '选择一个账号即可分页读取 INBOX 邮件列表。';
+      this.stateBannerEl.textContent = '选择一个账号即可分页读取邮件列表。';
       return;
     }
+
+    this.renderFolderOptions(state);
 
     this.accountTitleEl.textContent = state.account.email;
     this.accountServerEl.textContent = state.account.imapHost
@@ -268,7 +358,7 @@ export class MessageListPaneView {
       this.listEl.replaceChildren();
       this.stateBannerEl.hidden = false;
       this.stateBannerEl.className = 'pane-empty';
-      this.stateBannerEl.textContent = '收件箱当前没有邮件。';
+      this.stateBannerEl.textContent = '该邮件夹当前没有邮件。';
       return;
     }
 
@@ -277,7 +367,7 @@ export class MessageListPaneView {
       this.stateBannerEl.hidden = false;
       this.stateBannerEl.className = 'pane-empty';
       this.stateBannerEl.textContent = state.searchQuery.trim()
-        ? '当前页没有匹配该关键词的邮件。'
+        ? '没有匹配该关键词的邮件。'
         : '当前页没有未读邮件，可取消勾选「仅未读」查看全部。';
       return;
     }

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  clearCertAliasCache,
   clearDiscoverCache,
   discoverImapServer,
   parseAutoconfigXml,
@@ -12,6 +13,7 @@ import {
 describe('5-level IMAP discovery', () => {
   beforeEach(() => {
     clearDiscoverCache();
+    clearCertAliasCache();
   });
 
   it('Level 1: uses explicit override host/port/tlsMode immediately', async () => {
@@ -261,6 +263,115 @@ describe('5-level IMAP discovery', () => {
       tlsMode: 'tls',
       source: 'probe',
     });
+  });
+
+  it('Level 5: swaps in a certificate-valid alias when it resolves to the same mail server', async () => {
+    // Real-world case: regalia.nir.jp (CYBERHOME / MOSE shared hosting).
+    // mail.regalia.nir.jp only serves the provider wildcard cert (*.cyberhome.ne.jp),
+    // so Workers can never complete the TLS handshake on that hostname.
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('type=MX')) {
+        return new Response(
+          JSON.stringify({ Status: 0, Answer: [{ type: 15, data: '0 mx.mose-mail.jp.' }] }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('name=mail.regalia.nir.jp&type=A')) {
+        return new Response(
+          JSON.stringify({
+            Status: 0,
+            Answer: [
+              { type: 5, data: 'mose-fnj-mbox002-v4.xspmail.jp.' },
+              { type: 1, data: '220.156.64.109' },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('name=mail.cyberhome.ne.jp&type=A')) {
+        return new Response(
+          JSON.stringify({
+            Status: 0,
+            Answer: [
+              { type: 5, data: 'mose-fnj-mbox002-v4.xspmail.jp.' },
+              { type: 1, data: '220.156.64.109' },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ Status: 3 }), { status: 200 });
+    });
+
+    const probed: string[] = [];
+    const probeImapFn = vi.fn(async (cfg) => {
+      probed.push(cfg.host);
+      return cfg.host === 'mail.cyberhome.ne.jp';
+    });
+
+    const res = await discoverImapServer('misaho63@regalia.nir.jp', {
+      fetchFn: fetchFn as unknown as typeof fetch,
+      probeImapFn,
+    });
+    expect(res).toEqual({
+      host: 'mail.cyberhome.ne.jp',
+      port: 993,
+      tlsMode: 'tls',
+      source: 'probe',
+    });
+    expect(probed[0]).toBe('mail.cyberhome.ne.jp');
+  });
+
+  it('Level 5: never uses the alias when it points at a different backend shard', async () => {
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('type=MX')) {
+        return new Response(
+          JSON.stringify({ Status: 0, Answer: [{ type: 15, data: '0 mx.mose-mail.jp.' }] }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('name=mail.other-shard.nir.jp&type=A')) {
+        return new Response(
+          JSON.stringify({
+            Status: 0,
+            Answer: [
+              { type: 5, data: 'mose-ucv-mbox002-v4.xspmail.jp.' },
+              { type: 1, data: '220.156.64.123' },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('name=mail.cyberhome.ne.jp&type=A')) {
+        return new Response(
+          JSON.stringify({
+            Status: 0,
+            Answer: [
+              { type: 5, data: 'mose-fnj-mbox002-v4.xspmail.jp.' },
+              { type: 1, data: '220.156.64.109' },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ Status: 3 }), { status: 200 });
+    });
+
+    const probed: string[] = [];
+    const probeImapFn = vi.fn(async (cfg) => {
+      probed.push(cfg.host);
+      return cfg.host === 'mail.cyberhome.ne.jp';
+    });
+
+    await expect(
+      discoverImapServer('user@other-shard.nir.jp', {
+        fetchFn: fetchFn as unknown as typeof fetch,
+        probeImapFn,
+      }),
+    ).rejects.toMatchObject({ code: 'DISCOVER_FAILED' });
+    expect(probed).not.toContain('mail.cyberhome.ne.jp');
   });
 
   it('ignores null MX and null SRV targets', () => {

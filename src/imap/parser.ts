@@ -548,6 +548,59 @@ export function parseFetchDetailResponse(tokens: ImapValue[]): {
   return { uid, size, bodyBytes };
 }
 
+export interface FetchPartResult {
+  uid?: number;
+  size?: number;
+  bodyStructure?: ImapValue;
+  /** section name (upper-cased, e.g. "HEADER", "1", "1.2") -> raw bytes */
+  parts: Map<string, Uint8Array>;
+}
+
+/**
+ * Parses a FETCH response that can carry BODYSTRUCTURE plus several BODY[...] sections at once.
+ */
+export function parseFetchPartMap(tokens: ImapValue[]): FetchPartResult | undefined {
+  if (tokens.length < 4 || tokens[0] !== '*') return undefined;
+  const keyword = typeof tokens[2] === 'string' ? tokens[2].toUpperCase() : '';
+  if (keyword !== 'FETCH') return undefined;
+  const attrs = tokens[3];
+  if (!Array.isArray(attrs)) return undefined;
+
+  const parts = new Map<string, Uint8Array>();
+  let uid: number | undefined;
+  let size: number | undefined;
+  let bodyStructure: ImapValue | undefined;
+
+  for (let i = 0; i + 1 < attrs.length; i += 2) {
+    const rawKey = attrs[i];
+    const key = typeof rawKey === 'string' ? rawKey : '';
+    const upper = key.toUpperCase();
+    const val = attrs[i + 1];
+
+    if (upper === 'UID') {
+      const parsed = Number(imapValueToString(val));
+      if (Number.isFinite(parsed)) uid = parsed;
+    } else if (upper === 'RFC822.SIZE') {
+      const parsed = Number(imapValueToString(val));
+      if (Number.isFinite(parsed)) size = parsed;
+    } else if (upper === 'BODYSTRUCTURE') {
+      bodyStructure = val;
+    } else if (upper.startsWith('BODY[')) {
+      const open = key.indexOf('[');
+      const close = key.indexOf(']', open + 1);
+      if (open === -1 || close === -1) continue;
+      const section = key.slice(open + 1, close).trim().toUpperCase();
+      if (isImapLiteral(val)) {
+        parts.set(section, val.bytes);
+      } else if (typeof val === 'string') {
+        parts.set(section, new TextEncoder().encode(val));
+      }
+    }
+  }
+
+  return { uid, size, bodyStructure, parts };
+}
+
 export function compressUidSet(uids: number[]): { uidSet: string; uniqueUids: number[] } {
   const valid = new Set<number>();
   for (const uid of uids) {

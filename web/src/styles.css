@@ -1041,6 +1041,30 @@ progress {
   align-items: center;
   justify-content: space-between;
   gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.mailbox-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  flex: 1 1 12rem;
+}
+
+.mailbox-folder-select {
+  max-width: 100%;
+  min-width: 0;
+  padding: 0.24rem 0.4rem;
+  font-size: 0.78rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+  color: inherit;
+}
+
+.mailbox-folder-select:disabled {
+  opacity: 0.6;
 }
 
 .mailbox-checks {
@@ -1349,6 +1373,31 @@ progress {
   border-radius: 0.38rem;
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-hairline);
+}
+
+.attachment-download-btn {
+  font: inherit;
+  font-size: 0.74rem;
+  padding: 0.18rem 0.52rem;
+  border-radius: 0.38rem;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: inherit;
+  cursor: pointer;
+  max-width: 22rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-download-btn:hover {
+  border-color: var(--accent, #2563eb);
+  color: var(--accent, #2563eb);
+}
+
+.attachment-download-btn:disabled {
+  cursor: progress;
+  opacity: 0.65;
 }
 
 .detail-render-box {
